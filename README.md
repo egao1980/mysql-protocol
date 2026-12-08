@@ -1,0 +1,73 @@
+# mysql-protocol
+
+Pure-Lisp MySQL / MariaDB client for [cl-stack](https://github.com/egao1980/cl-stack). Nick: `stack-mysql`.
+
+No libmysqlclient / libmariadb: the same code runs on Linux, macOS and Windows. Sockets come from `io-socket`, TLS from `cl-stack-ssl`, SHA-1 / SHA-256 from `crypto-protocol`.
+
+- Handshake v10, `HandshakeResponse41`, auth switch
+- `caching_sha2_password` (fast path; full auth over TLS) and `mysql_native_password`
+- TLS: `:preferred` (default, like the mysql CLI), `t` / `:required`, `nil`
+- Text protocol (`query`) and binary protocol (`prepare` / `execute-statement`)
+- Multi-result sets (`CALL`), 16 MiB+ packets, `COM_PING`, `COM_RESET_CONNECTION`, `COM_INIT_DB`
+
+The SQL layer is `sql-backend-mysql` in [sql-protocol](https://github.com/egao1980/sql-protocol); the dialect is [sql-query-mysql](https://github.com/egao1980/sql-query-mysql).
+
+## Use
+
+```lisp
+(asdf:load-system "mysql-protocol")
+
+(stack-mysql:with-connection (c :host "127.0.0.1" :user "app" :password "secret"
+                                :database "app")
+  (stack-mysql:query c "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v DECIMAL(10,2))")
+  (stack-mysql:execute c "INSERT INTO t (v) VALUES (?)" '(12/5))   ; prepared, binary
+  (stack-mysql:result-rows (stack-mysql:query c "SELECT * FROM t")))
+;; ⇒ (#(1 12/5))
+```
+
+`execute` without params runs `query` (text protocol); with params it prepares, executes and closes. Both return `(values result more-results)`. A `mysql-result` has `result-columns`, `result-rows` (simple-vectors), `result-affected-rows`, `result-last-insert-id`, `result-warnings`.
+
+`connect` keys: `:host :port :user :password :database :tls :tls-verify :connect-timeout :read-timeout :time-zone`.
+
+## Values
+
+| MySQL | Lisp |
+|-------|------|
+| TINYINT … BIGINT (signed / UNSIGNED), YEAR | integer |
+| DECIMAL | exact rational (`1.50` → `3/2`) |
+| FLOAT / DOUBLE | single-float / double-float |
+| DATE / DATETIME / TIME | `stack-datetime` date / moment / duration |
+| TIMESTAMP | zoned-moment at the session offset (`:time-zone`, default `+00:00`); moment if `:time-zone nil` |
+| zero dates (`0000-00-00`) | the text |
+| BIT | non-negative integer |
+| CHAR / VARCHAR / TEXT / ENUM / SET | string |
+| JSON | string, or `(funcall *json-decoder* text)` |
+| BINARY / VARBINARY / BLOB / GEOMETRY | octet vector |
+| NULL | NIL |
+
+Parameters: integer (up to unsigned 64-bit), ratio (DECIMAL), float, string, octet vector, `stack-datetime` date / moment / duration; zoned-moments and instants are sent at the session offset. NIL is NULL, T is 1.
+
+## Conditions
+
+`mysql-error` → `mysql-server-error` (code, sqlstate; connection stays usable), `mysql-connection-error` (cause; connection closed), `mysql-auth-error`, `mysql-protocol-error`. `connect` offers `retry`.
+
+## Limits
+
+- `caching_sha2_password` full auth on a plain connection needs RSA key exchange, not supported yet: use TLS (default `:preferred`) or a warm server cache.
+- Results are buffered (like PyMySQL's default cursor). No `LOAD DATA LOCAL INFILE`.
+- No custom CA file for `tls-verify` yet.
+
+## Tests and parity
+
+```sh
+cl-repo test                                   # offline codecs; live tests skip
+MYSQL_TEST_PORT=3306 MYSQL_TEST_PASSWORD=... cl-repo test
+```
+
+Live tests read `MYSQL_TEST_HOST/PORT/USER/PASSWORD/DATABASE` (default `127.0.0.1:3306`, root, `cltest`); `MYSQL_TEST_SHA2_USER/PASSWORD` adds the caching_sha2 cold/warm cache test; `MYSQL_TEST_REQUIRED=1` turns skips into failures.
+
+`parity/gen_pymysql.py` freezes PyMySQL's values for the same SQL (`uv run --with pymysql python parity/gen_pymysql.py --port … > parity/pymysql-mysql.sexp`). The parity test runs each case through both the text and the binary protocol: 226 of 226 values agree on MySQL 26.10 and on MariaDB 13.1 (PyMySQL 2.2.8). BIT is an integer here, bytes in PyMySQL; the test compares them as numbers.
+
+## License
+
+MIT

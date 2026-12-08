@@ -1,0 +1,432 @@
+(in-package #:mysql-protocol)
+
+;;; Connection: TCP through io-socket (deadline-bounded, every OS), optional
+;;; TLS upgrade through cl-stack-ssl (cl+ssl), HandshakeV10 +
+;;; HandshakeResponse41, auth plugins mysql_native_password and
+;;; caching_sha2_password (fast path; full auth over TLS).
+
+(defclass mysql-connection ()
+  ((host :initarg :host :reader connection-host)
+   (port :initarg :port :reader connection-port)
+   (user :initarg :user :reader connection-user)
+   (password :initarg :password)
+   (database :initarg :database :accessor connection-database)
+   (tls :initarg :tls)
+   (tls-verify :initarg :tls-verify)
+   (connect-timeout :initarg :connect-timeout)
+   (read-timeout :initarg :read-timeout)
+   (time-zone :initarg :time-zone)
+   (socket :initform nil :accessor %socket)
+   (stream :initform nil :accessor %stream)
+   (seq :initform 0 :accessor %seq)
+   (capabilities :initform 0 :accessor %capabilities)
+   (server-version :initform nil :reader connection-server-version
+                   :writer (setf %server-version))
+   (thread-id :initform nil :reader connection-thread-id
+              :writer (setf %thread-id))
+   (tls-p :initform nil :reader connection-tls-p :writer (setf %tls-p))
+   (auth-plugin :initform nil :reader connection-auth-plugin
+                :writer (setf %auth-plugin))
+   (status :initform 0 :reader connection-status :writer (setf %status))
+   (tz-offset :initform nil :reader connection-time-zone-offset
+              :writer (setf %tz-offset)
+              :documentation "Session time_zone offset in seconds when it is a
+fixed offset this client set (CONNECT :time-zone); else NIL.")
+   (lock :initform (bt2:make-recursive-lock :name "mysql-connection") :reader %lock))
+  (:documentation "One MySQL / MariaDB session. Commands are serialized by a lock;
+one result is read fully before the next command (buffered, like PyMySQL's
+default cursor)."))
+
+(defmethod print-object ((c mysql-connection) stream)
+  (print-unreadable-object (c stream :type t :identity t)
+    (format stream "~a@~a:~d~@[ ~a~]~:[ closed~;~]"
+            (connection-user c) (connection-host c) (connection-port c)
+            (connection-server-version c) (connection-open-p c))))
+
+(defun connection-open-p (connection)
+  (and (%stream connection) t))
+
+(defun connection-mariadb-p (connection)
+  (let ((v (connection-server-version connection)))
+    (and v (search "MariaDB" v) t)))
+
+(defun in-transaction-p (connection)
+  "True while the server reports an open transaction (SERVER_STATUS_IN_TRANS)."
+  (logtest +status-in-trans+ (connection-status connection)))
+
+;;; ---------------------------------------------------------------------------
+;;; Transport
+;;; ---------------------------------------------------------------------------
+
+(defun %drop (connection)
+  "Close the transport without a COM_QUIT. Idempotent."
+  (let ((stream (%stream connection))
+        (socket (%socket connection)))
+    (setf (%stream connection) nil
+          (%socket connection) nil)
+    (unwind-protect
+         (handler-case
+             (when (and stream (not (eq stream socket)))
+               (close stream :abort t))
+           ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil))
+      (handler-case
+          (when socket (close socket :abort t))
+        ((or stream-error usocket:socket-error) () nil)))))
+
+(defmacro %with-transport ((connection what) &body body)
+  "Run BODY; a transport failure closes CONNECTION and signals
+MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
+  (let ((c (gensym "C")) (e (gensym "E")))
+    `(let ((,c ,connection))
+       (handler-case (progn ,@body)
+         ((or io-socket:io-timeout io-socket:io-socket-error
+              usocket:socket-error usocket:ns-error stream-error end-of-file
+              cl+ssl::cl+ssl-error cl+ssl::hostname-verification-error
+              #+sbcl sb-bsd-sockets:socket-error
+              #+sbcl sb-bsd-sockets:name-service-error
+              #+sbcl sb-sys:deadline-timeout)
+             (,e)
+           (%drop ,c)
+           (error 'mysql-connection-error
+                  :message (format nil "~a ~a:~d" ,what (connection-host ,c)
+                                   (connection-port ,c))
+                  :cause ,e))))))
+
+(defun %stream-or-error (connection)
+  (or (%stream connection)
+      (error 'mysql-connection-error :message "connection is closed")))
+
+(defun %read-exactly (stream buf)
+  (let ((n (read-sequence buf stream)))
+    (when (< n (length buf))
+      (error 'end-of-file :stream stream))
+    buf))
+
+(defun %read-packet (connection)
+  "Next payload (octets), joining 16 MiB continuation packets."
+  (let ((stream (%stream-or-error connection))
+        (header (make-array 4 :element-type '(unsigned-byte 8)))
+        (parts '()))
+    (loop
+      (%read-exactly stream header)
+      (let* ((len (logior (aref header 0) (ash (aref header 1) 8) (ash (aref header 2) 16)))
+             (body (make-array len :element-type '(unsigned-byte 8))))
+        (setf (%seq connection) (logand #xff (1+ (aref header 3))))
+        (%read-exactly stream body)
+        (push body parts)
+        (when (< len +max-packet+)
+          (return))))
+    (if (null (rest parts))
+        (first parts)
+        (let ((w (make-writer)))
+          (dolist (p (nreverse parts) (writer-octets w))
+            (write-bytes w p))))))
+
+(defun %write-packet (connection payload)
+  "Frame PAYLOAD (split at 16 MiB) with the next sequence ids and flush."
+  (let ((stream (%stream-or-error connection))
+        (header (make-array 4 :element-type '(unsigned-byte 8)))
+        (start 0)
+        (n (length payload)))
+    (loop
+      (let ((len (min +max-packet+ (- n start))))
+        (setf (aref header 0) (ldb (byte 8 0) len)
+              (aref header 1) (ldb (byte 8 8) len)
+              (aref header 2) (ldb (byte 8 16) len)
+              (aref header 3) (%seq connection))
+        (setf (%seq connection) (logand #xff (1+ (%seq connection))))
+        (write-sequence header stream)
+        (write-sequence payload stream :start start :end (+ start len))
+        (incf start len)
+        (when (< len +max-packet+)
+          (return))))
+    (force-output stream)))
+
+;;; ---------------------------------------------------------------------------
+;;; Generic packets
+;;; ---------------------------------------------------------------------------
+
+(defun err-packet-p (payload) (and (plusp (length payload)) (= #xff (aref payload 0))))
+(defun ok-packet-p (payload) (and (plusp (length payload)) (= #x00 (aref payload 0))))
+(defun eof-packet-p (payload)
+  (and (plusp (length payload)) (= #xfe (aref payload 0)) (< (length payload) 9)))
+
+(defun signal-err-packet (payload)
+  (let ((r (make-reader payload 1)))
+    (let ((code (read-uint r 2))
+          (state nil))
+      (when (eql (peek-u8 r) (char-code #\#))
+        (read-u8 r)
+        (setf state (utf8 (read-bytes r 5))))
+      (error 'mysql-server-error :code code :sqlstate state
+                                 :message (utf8 (read-rest r))))))
+
+(defun parse-ok-packet (connection payload)
+  "→ (values affected-rows last-insert-id warnings info). Updates status."
+  (let* ((r (make-reader payload 1))
+         (affected (read-lenenc-int r))
+         (insert-id (read-lenenc-int r))
+         (status (read-uint r 2))
+         (warnings (read-uint r 2))
+         (info (if (reader-done-p r) "" (utf8 (read-rest r)))))
+    (setf (%status connection) status)
+    (values affected insert-id warnings info)))
+
+(defun parse-eof-packet (connection payload)
+  "→ warnings. Updates status."
+  (let ((r (make-reader payload 1)))
+    (if (>= (reader-remaining r) 4)
+        (let ((warnings (read-uint r 2)))
+          (setf (%status connection) (read-uint r 2))
+          warnings)
+        0)))
+
+(defun %start-command (connection command &optional payload)
+  "Send COMMAND byte + PAYLOAD as a new exchange (sequence 0)."
+  (setf (%seq connection) 0)
+  (let ((w (make-writer)))
+    (write-u8 w command)
+    (when payload (write-bytes w payload))
+    (%write-packet connection (writer-octets w))))
+
+(defun %expect-ok (connection)
+  (let ((p (%read-packet connection)))
+    (cond ((ok-packet-p p) (parse-ok-packet connection p))
+          ((err-packet-p p) (signal-err-packet p))
+          (t (error 'mysql-protocol-error :message "expected an OK packet")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Handshake
+;;; ---------------------------------------------------------------------------
+
+(defun %ip-literal-p (host)
+  (or (find #\: host)
+      (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host)))
+
+(defun %start-tls (connection)
+  (with-slots (host tls-verify) connection
+    (let* ((socket (%socket connection))
+           (raw (or (io-socket:deadline-stream-fd socket)
+                    (usocket:socket-stream (io-socket:deadline-stream-socket socket))))
+           (tls (apply #'cl+ssl:make-ssl-client-stream raw
+                       :verify tls-verify
+                       (unless (%ip-literal-p host) (list :hostname host)))))
+      (setf (%stream connection) tls
+            (%tls-p connection) t))))
+
+(defun %client-capabilities (server-caps database tls)
+  (logand server-caps
+          (logior +client-long-password+ +client-long-flag+ +client-protocol-41+
+                  +client-transactions+ +client-secure-connection+
+                  +client-multi-results+ +client-ps-multi-results+
+                  +client-plugin-auth+ +client-plugin-auth-lenenc-data+
+                  (if database +client-connect-with-db+ 0)
+                  (if tls +client-ssl+ 0))))
+
+(defun %write-handshake-prefix (w caps)
+  (write-uint w 4 caps)
+  (write-uint w 4 +max-packet+)
+  (write-u8 w +charset-utf8mb4+)
+  (write-bytes w (make-array 23 :element-type '(unsigned-byte 8) :initial-element 0)))
+
+(defun %handshake (connection)
+  (with-slots (user password database tls) connection
+    (let* ((p (%read-packet connection))
+           (r (make-reader p)))
+      (when (err-packet-p p) (signal-err-packet p))
+      (let ((proto (read-u8 r)))
+        (unless (= proto 10)
+          (error 'mysql-protocol-error
+                 :message (format nil "unsupported handshake protocol ~d" proto))))
+      (setf (%server-version connection) (read-nul-string r))
+      (setf (%thread-id connection) (read-uint r 4))
+      (let* ((scramble1 (read-bytes r 8))
+             (_ (read-u8 r))
+             (cap-low (read-uint r 2))
+             (_charset (read-u8 r))
+             (status (read-uint r 2))
+             (cap-high (read-uint r 2))
+             (auth-len (read-u8 r))
+             (_reserved (read-bytes r 10))
+             (caps (logior cap-low (ash cap-high 16)))
+             (scramble2 (read-bytes r (min (reader-remaining r)
+                                           (max 13 (- auth-len 8)))))
+             (plugin (if (reader-done-p r) "mysql_native_password" (read-nul-string r)))
+             (scramble (concatenate 'octets scramble1
+                                    (subseq scramble2 0 (min 12 (length scramble2)))))
+             (server-tls (logtest caps +client-ssl+))
+             (use-tls (ecase tls
+                        ((nil) nil)
+                        (:preferred server-tls)
+                        ((t :required)
+                         (unless server-tls
+                           (error 'mysql-connection-error
+                                  :message "TLS required but the server does not offer it"))
+                         t)))
+             (client-caps (%client-capabilities caps database use-tls)))
+        (declare (ignore _ _charset _reserved))
+        (setf (%status connection) status
+              (%capabilities connection) client-caps)
+        (when use-tls
+          (let ((w (make-writer)))
+            (%write-handshake-prefix w client-caps)
+            (%write-packet connection (writer-octets w)))
+          (%start-tls connection))
+        (let ((w (make-writer))
+              (auth (auth-response plugin password scramble)))
+          (%write-handshake-prefix w client-caps)
+          (write-nul-bytes w (to-utf8 (or user "")))
+          (if (logtest client-caps +client-plugin-auth-lenenc-data+)
+              (write-lenenc-bytes w auth)
+              (progn (write-u8 w (length auth)) (write-bytes w auth)))
+          (when database (write-nul-bytes w (to-utf8 database)))
+          (when (logtest client-caps +client-plugin-auth+)
+            (write-nul-bytes w (to-utf8 plugin)))
+          (%write-packet connection (writer-octets w)))
+        (%auth-loop connection plugin scramble)))))
+
+(defun %auth-loop (connection plugin scramble)
+  (with-slots (password) connection
+    (loop
+      (let ((p (%read-packet connection)))
+        (case (and (plusp (length p)) (aref p 0))
+          (#x00 (parse-ok-packet connection p)
+           (setf (%auth-plugin connection) plugin)
+           (return connection))
+          (#xff (signal-err-packet p))
+          (#xfe                           ; AuthSwitchRequest
+           (let ((r (make-reader p 1)))
+             (setf plugin (read-nul-string r))
+             (let ((data (read-rest r)))
+               (setf scramble (if (and (plusp (length data))
+                                       (zerop (aref data (1- (length data)))))
+                                  (subseq data 0 (1- (length data)))
+                                  data))))
+           (when (and (string= plugin "mysql_clear_password")
+                      (not (connection-tls-p connection)))
+             (error 'mysql-auth-error
+                    :message "server asked for mysql_clear_password on a plain connection"))
+           (%write-packet connection (auth-response plugin password scramble)))
+          (#x01                           ; AuthMoreData
+           (unless (string= plugin "caching_sha2_password")
+             (error 'mysql-protocol-error
+                    :message (format nil "unexpected auth data for ~a" plugin)))
+           (let ((code (and (> (length p) 1) (aref p 1))))
+             (case code
+               (3 nil)                    ; fast auth ok: OK packet follows
+               (4                         ; full auth
+                (unless (connection-tls-p connection)
+                  (error 'mysql-auth-error
+                         :message "caching_sha2_password full authentication needs TLS
+(connect with :tls :preferred or :required); RSA key exchange is not supported"))
+                (let ((w (make-writer)))
+                  (write-nul-bytes w (to-utf8 (or password "")))
+                  (%write-packet connection (writer-octets w))))
+               (t (error 'mysql-protocol-error
+                         :message (format nil "bad caching_sha2 auth state ~a" code))))))
+          (t (error 'mysql-protocol-error :message "unexpected packet during auth")))))))
+
+(defun %parse-offset (zone)
+  "Seconds east of UTC for \"+HH:MM\" / \"-HH:MM\" / \"UTC\", else NIL."
+  (cond ((null zone) nil)
+        ((member zone '("UTC" "+00:00" "-00:00" "Z") :test #'string-equal) 0)
+        ((and (= (length zone) 6) (find (char zone 0) "+-") (char= (char zone 3) #\:)
+              (digit-char-p (char zone 1)) (digit-char-p (char zone 2))
+              (digit-char-p (char zone 4)) (digit-char-p (char zone 5)))
+         (* (if (char= (char zone 0) #\-) -1 1)
+            (+ (* 3600 (parse-integer zone :start 1 :end 3))
+               (* 60 (parse-integer zone :start 4 :end 6)))))
+        (t nil)))
+
+(defun %setup-session (connection)
+  (with-slots (time-zone) connection
+    (when time-zone
+      (query connection (format nil "SET time_zone = '~a'" (escape-string time-zone)))
+      (setf (%tz-offset connection) (%parse-offset time-zone)))))
+
+(defun %open (connection)
+  (with-slots (host port connect-timeout read-timeout) connection
+    (let ((done nil))
+      (unwind-protect
+           (progn
+             (%with-transport (connection "connect")
+               (let ((socket (io-socket:socket-connect host port
+                                                       :connect-timeout connect-timeout
+                                                       :read-timeout (or read-timeout
+                                                                         connect-timeout)
+                                                       :write-timeout connect-timeout)))
+                 (setf (%socket connection) socket
+                       (%stream connection) socket)
+                 (%handshake connection)
+                 (setf (io-socket:deadline-stream-read-timeout socket) read-timeout)))
+             (%setup-session connection)
+             (setf done t)
+             connection)
+        (unless done (%drop connection))))))
+
+(defun connect (&key (host "127.0.0.1") (port 3306) user password database
+                  (tls :preferred) (tls-verify nil) (connect-timeout 10)
+                  (read-timeout nil) (time-zone "+00:00"))
+  "Open a MySQL / MariaDB session. → MYSQL-CONNECTION.
+ - TLS: NIL (never), :PREFERRED (default: when the server offers it, like the
+   mysql CLI), T or :REQUIRED. TLS-VERIFY is cl+ssl's :verify (NIL, :OPTIONAL,
+   :REQUIRED); NIL does not check the certificate.
+ - CONNECT-TIMEOUT bounds connect + handshake; READ-TIMEOUT is the idle window
+   of each later read (NIL: none — long queries are fine).
+ - TIME-ZONE sets the session time_zone (default \"+00:00\", so TIMESTAMP values
+   are UTC zoned-moments); NIL keeps the server's.
+A failed connect offers RETRY."
+  (loop
+    (restart-case
+        (return
+          (%open (make-instance 'mysql-connection
+                                :host host :port port :user user :password password
+                                :database database :tls tls :tls-verify tls-verify
+                                :connect-timeout connect-timeout
+                                :read-timeout read-timeout :time-zone time-zone)))
+      (retry ()
+        :report "Try to connect again."
+        nil))))
+
+(defun disconnect (connection)
+  "Send COM_QUIT (best effort) and close. Idempotent."
+  (bt2:with-recursive-lock-held ((%lock connection))
+    (when (%stream connection)
+      (handler-case (%with-transport (connection "quit")
+                      (%start-command connection +com-quit+))
+        (mysql-connection-error () nil))
+      (%drop connection)))
+  (values))
+
+(defmacro with-connection ((var &rest connect-args) &body body)
+  `(let ((,var (connect ,@connect-args)))
+     (unwind-protect (progn ,@body)
+       (disconnect ,var))))
+
+(defmacro %with-command ((connection what) &body body)
+  `(bt2:with-recursive-lock-held ((%lock ,connection))
+     (%with-transport (,connection ,what) ,@body)))
+
+(defun ping (connection)
+  "COM_PING. → T, or signals."
+  (%with-command (connection "ping")
+    (%start-command connection +com-ping+)
+    (%expect-ok connection)
+    t))
+
+(defun reset-connection (connection)
+  "COM_RESET_CONNECTION: roll back, drop temporaries and prepared statements,
+reset session variables; then re-apply the session time zone."
+  (%with-command (connection "reset")
+    (%start-command connection +com-reset-connection+)
+    (%expect-ok connection))
+  (%setup-session connection)
+  t)
+
+(defun use-database (connection database)
+  "COM_INIT_DB."
+  (%with-command (connection "init-db")
+    (%start-command connection +com-init-db+ (to-utf8 database))
+    (%expect-ok connection))
+  (setf (connection-database connection) database)
+  t)

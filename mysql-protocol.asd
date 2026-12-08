@@ -1,0 +1,34 @@
+(defsystem "mysql-protocol"
+  :version "0.1.0"
+  :description "Pure-Lisp MySQL / MariaDB client: handshake, caching_sha2_password + mysql_native_password, TLS (cl-stack-ssl), text and binary protocol, prepared statements"
+  :author "egao1980"
+  :license "MIT"
+  :depends-on ((:version "io-socket" "0.2.0") "usocket" "cl-stack-ssl"
+               "bordeaux-threads"
+               (:version "encoding-protocol" "0.3.0")
+               (:version "crypto-protocol" "0.8.0")
+               (:version "binary-protocol" "0.1.1")
+               (:version "datetime-protocol" "0.6.0"))
+  :serial t
+  :pathname "src"
+  :components ((:file "package")
+               (:file "conditions")
+               (:file "wire")
+               (:file "auth")
+               (:file "types")
+               (:file "connection")
+               (:file "query"))
+  :in-order-to ((test-op (test-op "mysql-protocol/tests"))))
+
+(defsystem "mysql-protocol/tests"
+  :depends-on ("mysql-protocol" "rove")
+  :pathname "tests"
+  :serial t
+  :components ((:file "package")
+               (:file "codec-test")
+               (:file "live-test")
+               (:file "parity-test")
+               (:static-file "parity/pymysql.sexp"))
+  :perform (test-op (o c)
+             (unless (symbol-call :rove :run c)
+               (error "tests failed for ~A" (component-name c)))))
