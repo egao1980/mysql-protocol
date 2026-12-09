@@ -13,6 +13,8 @@
    (database :initarg :database :accessor connection-database)
    (tls :initarg :tls)
    (tls-verify :initarg :tls-verify)
+   (server-public-key :initarg :server-public-key :initform nil)
+   (get-server-public-key :initarg :get-server-public-key :initform nil)
    (connect-timeout :initarg :connect-timeout)
    (read-timeout :initarg :read-timeout)
    (time-zone :initarg :time-zone)
@@ -314,17 +316,44 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
            (let ((code (and (> (length p) 1) (aref p 1))))
              (case code
                (3 nil)                    ; fast auth ok: OK packet follows
-               (4                         ; full auth
-                (unless (connection-tls-p connection)
-                  (error 'mysql-auth-error
-                         :message "caching_sha2_password full authentication needs TLS
-(connect with :tls :preferred or :required); RSA key exchange is not supported"))
-                (let ((w (make-writer)))
-                  (write-nul-bytes w (to-utf8 (or password "")))
-                  (%write-packet connection (writer-octets w))))
+               (4 (%full-auth connection password scramble)) ; full auth
                (t (error 'mysql-protocol-error
                          :message (format nil "bad caching_sha2 auth state ~a" code))))))
           (t (error 'mysql-protocol-error :message "unexpected packet during auth")))))))
+
+(defun %server-public-key (connection)
+  "PEM of the server's RSA key: the one given to CONNECT, else asked for
+(caching_sha2 request 2) when :GET-SERVER-PUBLIC-KEY allows it."
+  (with-slots (server-public-key get-server-public-key) connection
+    (cond (server-public-key server-public-key)
+          (get-server-public-key
+           (%write-packet connection (make-array 1 :element-type '(unsigned-byte 8)
+                                                   :initial-element 2))
+           (let ((p (%read-packet connection)))
+             (unless (and (> (length p) 1) (= (aref p 0) #x01))
+               (when (and (plusp (length p)) (= (aref p 0) #xff))
+                 (signal-err-packet p))
+               (error 'mysql-protocol-error :message "bad public key packet"))
+             (subseq p 1)))
+          (t (error 'mysql-auth-error
+                    :message "caching_sha2_password full authentication on a plain connection
+needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
+:get-server-public-key t (the key then comes unauthenticated over the wire)")))))
+
+(defun %full-auth (connection password scramble)
+  "caching_sha2_password full auth: cleartext over TLS, else the password
+(NUL-terminated) XOR the scramble, RSA-OAEP(SHA-1) to the server's key."
+  (let ((w (make-writer)))
+    (write-nul-bytes w (to-utf8 (or password "")))
+    (let ((pw (writer-octets w)))
+      (%write-packet
+       connection
+       (if (connection-tls-p connection)
+           pw
+           (stack-crypto:rsa-encrypt
+            (%xor pw scramble)
+            (stack-crypto:load-public-key (%server-public-key connection) :backend nil)
+            :hash :sha1 :backend nil))))))
 
 (defun %parse-offset (zone)
   "Seconds east of UTC for \"+HH:MM\" / \"-HH:MM\" / \"UTC\", else NIL."
@@ -366,7 +395,8 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
 
 (defun connect (&key (host "127.0.0.1") (port 3306) user password database
                   (tls :preferred) (tls-verify nil) (connect-timeout 10)
-                  (read-timeout nil) (time-zone "+00:00"))
+                  (read-timeout nil) (time-zone "+00:00")
+                  server-public-key get-server-public-key)
   "Open a MySQL / MariaDB session. → MYSQL-CONNECTION.
  - TLS: NIL (never), :PREFERRED (default: when the server offers it, like the
    mysql CLI), T or :REQUIRED. TLS-VERIFY is cl+ssl's :verify (NIL, :OPTIONAL,
@@ -375,6 +405,10 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
    of each later read (NIL: none — long queries are fine).
  - TIME-ZONE sets the session time_zone (default \"+00:00\", so TIMESTAMP values
    are UTC zoned-moments); NIL keeps the server's.
+ - caching_sha2_password full auth without TLS encrypts the password to the
+   server's RSA key: SERVER-PUBLIC-KEY (PEM string or octets), or with
+   GET-SERVER-PUBLIC-KEY T the server sends it (unauthenticated: a
+   man-in-the-middle can swap it). Neither: MYSQL-AUTH-ERROR.
 A failed connect offers RETRY."
   (loop
     (restart-case
@@ -383,7 +417,9 @@ A failed connect offers RETRY."
                                 :host host :port port :user user :password password
                                 :database database :tls tls :tls-verify tls-verify
                                 :connect-timeout connect-timeout
-                                :read-timeout read-timeout :time-zone time-zone)))
+                                :read-timeout read-timeout :time-zone time-zone
+                                :server-public-key server-public-key
+                                :get-server-public-key get-server-public-key)))
       (retry ()
         :report "Try to connect again."
         nil))))

@@ -1,12 +1,12 @@
 (defsystem "mysql-protocol"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "Pure-Lisp MySQL / MariaDB client: handshake, caching_sha2_password + mysql_native_password, TLS (cl-stack-ssl), text and binary protocol, prepared statements"
   :author "egao1980"
   :license "MIT"
   :depends-on ((:version "io-socket" "0.2.0") "usocket" "cl-stack-ssl"
                "bordeaux-threads"
                (:version "encoding-protocol" "0.3.0")
-               (:version "crypto-protocol" "0.8.0")
+               (:version "crypto-protocol" "0.9.1")
                (:version "binary-protocol" "0.1.1")
                (:version "datetime-protocol" "0.6.0"))
   :serial t

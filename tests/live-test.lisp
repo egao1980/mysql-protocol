@@ -128,19 +128,42 @@
 
 (deftest live-caching-sha2-user
   ;; MYSQL_TEST_SHA2_USER / _PASSWORD: a caching_sha2_password account.
-  ;; First connect over TLS does full auth (cleartext in TLS) and warms the
-  ;; server cache; then a plain connection takes the fast path.
+  ;; Cold cache (FLUSH PRIVILEGES): a plain connection does full auth, which
+  ;; needs the server's RSA key (given, or asked for); over TLS it sends the
+  ;; password in the TLS stream. A warm cache takes the fast path.
   (let ((user (%env "MYSQL_TEST_SHA2_USER" nil))
         (password (%env "MYSQL_TEST_SHA2_PASSWORD" "")))
     (if (null user)
         (skip "MYSQL_TEST_SHA2_USER not set")
-        (progn
-          ;; Cold cache: a plain connection cannot finish full auth.
-          (with-live (root) (query root "FLUSH PRIVILEGES"))
-          (ok (signals (connect :host (%env "MYSQL_TEST_HOST" "127.0.0.1")
-                                :port (parse-integer (%env "MYSQL_TEST_PORT" "3306"))
-                                :user user :password password :tls nil)
-                       'mysql-auth-error))
+        (flet ((cold () (with-live (root) (query root "FLUSH PRIVILEGES")))
+               (plain (&rest keys)
+                 (apply #'connect :host (%env "MYSQL_TEST_HOST" "127.0.0.1")
+                                  :port (parse-integer (%env "MYSQL_TEST_PORT" "3306"))
+                                  :user user :password password :tls nil keys)))
+          (cold)
+          (ok (signals (plain) 'mysql-auth-error) "no key, no TLS: refused")
+          (cold)
+          (let ((c (plain :get-server-public-key t)))
+            (unwind-protect
+                 (progn (ng (connection-tls-p c))
+                   (ok (ping c) "RSA full auth, key from the server"))
+              (disconnect c)))
+          (let ((pem (with-live (root)
+                       (second (first (rows (query root "SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'"))))))
+                (wrong (copy-seq password)))
+            (ok (search "BEGIN PUBLIC KEY" pem))
+            (cold)
+            (let ((c (plain :server-public-key pem)))
+              (unwind-protect (ok (ping c) "RSA full auth, pinned key")
+                (disconnect c)))
+            (cold)
+            (setf (char wrong 0) (if (char= (char wrong 0) #\x) #\y #\x))
+            (ok (signals (connect :host (%env "MYSQL_TEST_HOST" "127.0.0.1")
+                                  :port (parse-integer (%env "MYSQL_TEST_PORT" "3306"))
+                                  :user user :password wrong :tls nil :server-public-key pem)
+                  'mysql-error)
+                "wrong password over RSA: refused"))
+          (cold)
           (with-live (c :user user :password password :tls t)
             (ok (equal "caching_sha2_password" (connection-auth-plugin c))))
           (with-live (c :user user :password password :tls nil)
