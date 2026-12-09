@@ -5,7 +5,7 @@ Pure-Lisp MySQL / MariaDB client for [cl-stack](https://github.com/egao1980/cl-s
 No libmysqlclient / libmariadb: the same code runs on Linux, macOS and Windows. Sockets come from `io-socket`, TLS from `cl-stack-ssl`, SHA-1 / SHA-256 from `crypto-protocol`.
 
 - Handshake v10, `HandshakeResponse41`, auth switch
-- `caching_sha2_password` (fast path; full auth over TLS) and `mysql_native_password`
+- `caching_sha2_password` (fast path; full auth over TLS, or RSA-OAEP on a plain connection) and `mysql_native_password`
 - TLS: `:preferred` (default, like the mysql CLI), `t` / `:required`, `nil`
 - Text protocol (`query`) and binary protocol (`prepare` / `execute-statement`)
 - Multi-result sets (`CALL`), 16 MiB+ packets, `COM_PING`, `COM_RESET_CONNECTION`, `COM_INIT_DB`
@@ -53,7 +53,7 @@ Parameters: integer (up to unsigned 64-bit), ratio (DECIMAL), float, string, oct
 
 ## Limits
 
-- `caching_sha2_password` full auth on a plain connection needs RSA key exchange, not supported yet: use TLS (default `:preferred`) or a warm server cache.
+- `caching_sha2_password` full auth on a plain connection encrypts the password to the server's RSA key: pass `:server-public-key` (PEM), or `:get-server-public-key t` to fetch it (unauthenticated, like the mysql CLI's `--get-server-public-key`). Without either: `mysql-auth-error`.
 - Results are buffered (like PyMySQL's default cursor). No `LOAD DATA LOCAL INFILE`.
 - No custom CA file for `tls-verify` yet.
 
