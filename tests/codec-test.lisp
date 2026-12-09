@@ -122,3 +122,12 @@
 
 (deftest escape
   (ok (equal "a\\'b\\\\c\\n" (escape-string (format nil "a'b\\c~%")))))
+
+(deftest tls-verify-defaults
+  ;; #4: :auto verifies remote hosts, not loopback
+  (dolist (host '("localhost" "LOCALHOST" "127.0.0.1" "127.10.0.3" "::1"))
+    (ok (null (mysql-protocol::%effective-verify :auto host)) host))
+  (dolist (host '("db.example.com" "10.0.0.5" "192.168.1.2" "127.example.com" "2001:db8::1"))
+    (ok (eq :required (mysql-protocol::%effective-verify :auto host)) host))
+  (ok (null (mysql-protocol::%effective-verify nil "db.example.com")) "explicit opt-out")
+  (ok (eq :optional (mysql-protocol::%effective-verify :optional "localhost"))))

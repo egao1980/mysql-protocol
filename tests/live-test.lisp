@@ -169,3 +169,20 @@
           (with-live (c :user user :password password :tls nil)
             (ng (connection-tls-p c))
             (ok (ping c)))))))
+
+(deftest live-tls-verify
+  ;; The CI server's certificate is self-signed (auto-generated): verifying
+  ;; against the OS trust store fails; against its own CA (MYSQL_TEST_CA_FILE)
+  ;; it passes. 127.0.0.1 is an IP literal: chain check, no host name.
+  (with-live (probe)
+    (if (not (connection-tls-p probe))
+        (skip "server offers no TLS")
+        (progn
+          (ok (signals (apply #'connect (live-args :tls t :tls-verify :required))
+                       'mysql-connection-error)
+              "self-signed: refused")
+          (let ((ca (%env "MYSQL_TEST_CA_FILE" nil)))
+            (if (null ca)
+                (skip "MYSQL_TEST_CA_FILE not set")
+                (with-live (c :tls t :tls-verify :required :tls-ca-file ca)
+                  (ok (connection-tls-p c) "verified with the server's CA"))))))))

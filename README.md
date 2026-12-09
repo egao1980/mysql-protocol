@@ -27,7 +27,9 @@ The SQL layer is `sql-backend-mysql` in [sql-protocol](https://github.com/egao19
 
 `execute` without params runs `query` (text protocol); with params it prepares, executes and closes. Both return `(values result more-results)`. A `mysql-result` has `result-columns`, `result-rows` (simple-vectors), `result-affected-rows`, `result-last-insert-id`, `result-warnings`.
 
-`connect` keys: `:host :port :user :password :database :tls :tls-verify :connect-timeout :read-timeout :time-zone`.
+`connect` keys: `:host :port :user :password :database :tls :tls-verify :tls-ca-file :connect-timeout :read-timeout :time-zone :server-public-key :get-server-public-key`.
+
+TLS: `:tls-verify :auto` (default) checks the server certificate and host name against the OS trust store, except for loopback hosts; `:tls-ca-file` gives your own CA (PEM) for self-signed servers; `:tls-verify nil` turns the check off. `:tls :preferred` still falls back to plain TCP when the server has no TLS: use `:tls :required` where that matters.
 
 ## Values
 
@@ -55,7 +57,6 @@ Parameters: integer (up to unsigned 64-bit), ratio (DECIMAL), float, string, oct
 
 - `caching_sha2_password` full auth on a plain connection encrypts the password to the server's RSA key: pass `:server-public-key` (PEM), or `:get-server-public-key t` to fetch it (unauthenticated, like the mysql CLI's `--get-server-public-key`). Without either: `mysql-auth-error`.
 - Results are buffered (like PyMySQL's default cursor). No `LOAD DATA LOCAL INFILE`.
-- No custom CA file for `tls-verify` yet.
 
 ## Tests and parity
 
