@@ -58,6 +58,9 @@ jobs:
           mysql -h127.0.0.1 -uroot -prootpw -e "CREATE USER 'sha2'@'%' IDENTIFIED WITH caching_sha2_password BY 'sha2pass'; GRANT ALL ON cltest.* TO 'sha2'@'%';"
           echo "MYSQL_TEST_SHA2_USER=sha2" >> "$GITHUB_ENV"
           echo "MYSQL_TEST_SHA2_PASSWORD=sha2pass" >> "$GITHUB_ENV"
+          # the server's auto-generated CA, for the TLS verification test (#4)
+          docker cp "$(docker ps -q --filter ancestor=${{ matrix.image }} | head -1):/var/lib/mysql/ca.pem" "$RUNNER_TEMP/mysql-ca.pem"
+          echo "MYSQL_TEST_CA_FILE=$RUNNER_TEMP/mysql-ca.pem" >> "$GITHUB_ENV"
       - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
       - uses: egao1980/cl-repository/.github/actions/ci@main
         with:

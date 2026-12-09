@@ -13,6 +13,7 @@
    (database :initarg :database :accessor connection-database)
    (tls :initarg :tls)
    (tls-verify :initarg :tls-verify)
+   (tls-ca-file :initarg :tls-ca-file :initform nil)
    (server-public-key :initarg :server-public-key :initform nil)
    (get-server-public-key :initarg :get-server-public-key :initform nil)
    (connect-timeout :initarg :connect-timeout)
@@ -205,14 +206,36 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
   (or (find #\: host)
       (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host)))
 
+(defun %loopback-p (host)
+  "HOST names this machine: localhost, 127.0.0.0/8 or ::1."
+  (or (string-equal host "localhost")
+      (string= host "::1")
+      (and (> (length host) 4) (string= "127." host :end2 4)
+           (%ip-literal-p host))))
+
+(defun %effective-verify (tls-verify host)
+  "cl+ssl :verify for TLS-VERIFY: :AUTO verifies (:REQUIRED) unless HOST is
+loopback (#4)."
+  (if (eq tls-verify :auto)
+      (if (%loopback-p host) nil :required)
+      tls-verify))
+
 (defun %start-tls (connection)
-  (with-slots (host tls-verify) connection
+  (with-slots (host tls-verify tls-ca-file) connection
     (let* ((socket (%socket connection))
            (raw (or (io-socket:deadline-stream-fd socket)
                     (usocket:socket-stream (io-socket:deadline-stream-socket socket))))
-           (tls (apply #'cl+ssl:make-ssl-client-stream raw
-                       :verify tls-verify
-                       (unless (%ip-literal-p host) (list :hostname host)))))
+           (open (lambda ()
+                   (apply #'cl+ssl:make-ssl-client-stream raw
+                          :verify (%effective-verify tls-verify host)
+                          (unless (%ip-literal-p host) (list :hostname host)))))
+           (tls (if tls-ca-file
+                    (cl+ssl:with-global-context
+                        ((cl+ssl:make-context
+                          :verify-location (uiop:native-namestring tls-ca-file))
+                         :auto-free-p t)
+                      (funcall open))
+                    (funcall open))))
       (setf (%stream connection) tls
             (%tls-p connection) t))))
 
@@ -394,13 +417,17 @@ needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
         (unless done (%drop connection))))))
 
 (defun connect (&key (host "127.0.0.1") (port 3306) user password database
-                  (tls :preferred) (tls-verify nil) (connect-timeout 10)
+                  (tls :preferred) (tls-verify :auto) tls-ca-file (connect-timeout 10)
                   (read-timeout nil) (time-zone "+00:00")
                   server-public-key get-server-public-key)
   "Open a MySQL / MariaDB session. → MYSQL-CONNECTION.
  - TLS: NIL (never), :PREFERRED (default: when the server offers it, like the
-   mysql CLI), T or :REQUIRED. TLS-VERIFY is cl+ssl's :verify (NIL, :OPTIONAL,
-   :REQUIRED); NIL does not check the certificate.
+   mysql CLI), T or :REQUIRED. TLS-VERIFY: :AUTO (default) checks the
+   certificate and host name against the OS trust store unless HOST is
+   loopback (localhost, 127.x, ::1); else cl+ssl's :verify (NIL: no check,
+   :OPTIONAL, :REQUIRED). TLS-CA-FILE (PEM) replaces the trust store, for
+   self-signed or private-CA servers. :PREFERRED still falls back to plain
+   TCP when the server offers no TLS: use :TLS :REQUIRED against strippers.
  - CONNECT-TIMEOUT bounds connect + handshake; READ-TIMEOUT is the idle window
    of each later read (NIL: none — long queries are fine).
  - TIME-ZONE sets the session time_zone (default \"+00:00\", so TIMESTAMP values
@@ -416,6 +443,7 @@ A failed connect offers RETRY."
           (%open (make-instance 'mysql-connection
                                 :host host :port port :user user :password password
                                 :database database :tls tls :tls-verify tls-verify
+                                :tls-ca-file tls-ca-file
                                 :connect-timeout connect-timeout
                                 :read-timeout read-timeout :time-zone time-zone
                                 :server-public-key server-public-key
