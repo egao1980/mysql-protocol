@@ -225,16 +225,22 @@ loopback (#4)."
 (defun %start-tls (connection)
   "Wrap the socket in TLS (cl-stack-ssl): the stack's TLS defaults, and the
 host name (an IP literal: the certificate's IP entries) checked unless
-TLS-VERIFY says NIL."
-  (with-slots (host tls-verify tls-ca-file) connection
+TLS-VERIFY says NIL. The handshake runs under WITH-IO-DEADLINE of
+CONNECT-TIMEOUT seconds: cl+ssl waits on the raw descriptor, which the
+socket's own idle windows do not bound."
+  (with-slots (host tls-verify tls-ca-file connect-timeout) connection
     (let* ((socket (%socket connection))
            (raw (or (io-socket:deadline-stream-fd socket)
                     (usocket:socket-stream (io-socket:deadline-stream-socket socket)))))
-      (setf (%stream connection)
-            (cl-stack-ssl:make-tls-client-stream raw :hostname host
-                                                     :verify (%effective-verify tls-verify host)
-                                                     :ca-file tls-ca-file)
-            (%tls-p connection) t))))
+      (flet ((handshake ()
+               (cl-stack-ssl:make-tls-client-stream raw :hostname host
+                                                        :verify (%effective-verify tls-verify host)
+                                                        :ca-file tls-ca-file)))
+        (setf (%stream connection)
+              (if connect-timeout
+                  (io-socket:with-io-deadline (connect-timeout) (handshake))
+                  (handshake))
+              (%tls-p connection) t)))))
 
 (defun %client-capabilities (server-caps database tls)
   (logand server-caps

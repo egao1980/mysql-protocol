@@ -24,22 +24,24 @@
 
 (defun %tls-server (&key (cert "server") context)
   "Script: greet with CLIENT_SSL, take the SSLRequest, serve TLS with CERT
-(.crt / .key) on CONTEXT when given, then log in and drain."
+(.crt / .key) on CONTEXT when given, then log in and drain. Every wait is
+bounded (10 s), so a client that stalls fails the test instead of hanging it."
   (lambda (s)
-    (%send s 0 (%tls-greeting))
-    (%recv s)
-    (flet ((serve ()
-             (let ((tls (cl+ssl:make-ssl-server-stream
-                         (%raw s) :certificate (%cert (format nil "~a.crt" cert))
-                                  :key (%cert (format nil "~a.key" cert)))))
-               (unwind-protect
-                    (progn (%recv tls)
-                           (%send tls 3 +ok+)
-                           (loop while (%recv tls)))
-                 (ignore-errors (close tls))))))
-      (if context
-          (cl+ssl:with-global-context (context) (serve))
-          (serve)))))
+    (io-socket:with-io-deadline (10)
+      (%send s 0 (%tls-greeting))
+      (%recv s)
+      (flet ((serve ()
+               (let ((tls (cl+ssl:make-ssl-server-stream
+                           (%raw s) :certificate (%cert (format nil "~a.crt" cert))
+                           :key (%cert (format nil "~a.key" cert)))))
+                 (unwind-protect
+                      (progn (%recv tls)
+                        (%send tls 3 +ok+)
+                        (loop while (%recv tls)))
+                   (ignore-errors (close tls))))))
+        (if context
+            (cl+ssl:with-global-context (context) (serve))
+            (serve))))))
 
 (defun %plain-after-ssl-request (s)
   "Script: offer TLS, then answer the ClientHello in plain text."
@@ -90,6 +92,26 @@ TLS, or the MYSQL-CONNECTION-ERROR."
     (ok (typep cause 'cl-stack-ssl:tls-handshake-error))
     (ok (typep (and cause (cl-stack-ssl:tls-error-cause cause)) 'cl-stack-ssl:cl+ssl-error)
         "cl+ssl's condition is kept")))
+
+(deftest tls-silent-peer-is-bounded-by-connect-timeout
+  ;; Offer TLS, take the SSLRequest, then never answer the ClientHello: the
+  ;; handshake ends after :connect-timeout, not never.
+  (let* ((start (get-internal-real-time))
+         (e (with-fake-server (port)
+                (lambda (s)
+                  (%send s 0 (%tls-greeting))
+                  (%recv s)
+                  (io-socket:with-io-deadline (10)
+                    (loop while (read-byte s nil))))
+              (handler-case
+                  (progn (disconnect (connect :host "127.0.0.1" :port port :user "app"
+                                              :password "pw" :time-zone nil :tls :required
+                                              :tls-verify nil :connect-timeout 1))
+                    nil)
+                (mysql-connection-error (e) e))))
+         (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+    (ok (typep e 'mysql-connection-error))
+    (ok (< seconds 8) (format nil "within the connect timeout (~,1F s)" seconds))))
 
 (deftest tls-ca-file-keeps-stack-defaults
   ;; A server with only TLS 1.2 and RSA key exchange: the stack defaults
