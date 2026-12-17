@@ -16,6 +16,7 @@
    (tls-ca-file :initarg :tls-ca-file :initform nil)
    (server-public-key :initarg :server-public-key :initform nil)
    (get-server-public-key :initarg :get-server-public-key :initform nil)
+   (allow-cleartext-password :initarg :allow-cleartext-password :initform nil)
    (connect-timeout :initarg :connect-timeout)
    (read-timeout :initarg :read-timeout)
    (time-zone :initarg :time-zone)
@@ -254,6 +255,19 @@ loopback (#4)."
   (write-u8 w +charset-utf8mb4+)
   (write-bytes w (make-array 23 :element-type '(unsigned-byte 8) :initial-element 0)))
 
+(defun %check-auth-plugin (connection plugin)
+  "Refuse mysql_clear_password before the password is written: it needs TLS
+and the :ALLOW-CLEARTEXT-PASSWORD opt-in, whether the greeting or an
+AuthSwitchRequest names it (#8)."
+  (when (string= plugin "mysql_clear_password")
+    (unless (connection-tls-p connection)
+      (error 'mysql-auth-error
+             :message "server asked for mysql_clear_password on a plain connection"))
+    (unless (slot-value connection 'allow-cleartext-password)
+      (error 'mysql-auth-error
+             :message "server asked for mysql_clear_password: connect with
+:allow-cleartext-password t to send the password over TLS"))))
+
 (defun %handshake (connection)
   (with-slots (user password database tls) connection
     (let* ((p (%read-packet connection))
@@ -298,7 +312,8 @@ loopback (#4)."
             (%write-packet connection (writer-octets w)))
           (%start-tls connection))
         (let ((w (make-writer))
-              (auth (auth-response plugin password scramble)))
+              (auth (progn (%check-auth-plugin connection plugin)
+                      (auth-response plugin password scramble))))
           (%write-handshake-prefix w client-caps)
           (write-nul-bytes w (to-utf8 (or user "")))
           (if (logtest client-caps +client-plugin-auth-lenenc-data+)
@@ -327,10 +342,7 @@ loopback (#4)."
                                        (zerop (aref data (1- (length data)))))
                                   (subseq data 0 (1- (length data)))
                                   data))))
-           (when (and (string= plugin "mysql_clear_password")
-                      (not (connection-tls-p connection)))
-             (error 'mysql-auth-error
-                    :message "server asked for mysql_clear_password on a plain connection"))
+           (%check-auth-plugin connection plugin)
            (%write-packet connection (auth-response plugin password scramble)))
           (#x01                           ; AuthMoreData
            (unless (string= plugin "caching_sha2_password")
@@ -419,7 +431,7 @@ needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
 (defun connect (&key (host "127.0.0.1") (port 3306) user password database
                   (tls :preferred) (tls-verify :auto) tls-ca-file (connect-timeout 10)
                   (read-timeout nil) (time-zone "+00:00")
-                  server-public-key get-server-public-key)
+                  server-public-key get-server-public-key allow-cleartext-password)
   "Open a MySQL / MariaDB session. → MYSQL-CONNECTION.
  - TLS: NIL (never), :PREFERRED (default: when the server offers it, like the
    mysql CLI), T or :REQUIRED. TLS-VERIFY: :AUTO (default) checks the
@@ -436,18 +448,22 @@ needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
    server's RSA key: SERVER-PUBLIC-KEY (PEM string or octets), or with
    GET-SERVER-PUBLIC-KEY T the server sends it (unauthenticated: a
    man-in-the-middle can swap it). Neither: MYSQL-AUTH-ERROR.
+ - ALLOW-CLEARTEXT-PASSWORD T lets a server that asks for mysql_clear_password
+   (PAM, LDAP) have the password, over TLS only. Default NIL: MYSQL-AUTH-ERROR
+   before the password is sent, like libmysqlclient's ENABLE_CLEARTEXT_PLUGIN.
 A failed connect offers RETRY."
   (loop
     (restart-case
         (return
-          (%open (make-instance 'mysql-connection
-                                :host host :port port :user user :password password
-                                :database database :tls tls :tls-verify tls-verify
-                                :tls-ca-file tls-ca-file
-                                :connect-timeout connect-timeout
-                                :read-timeout read-timeout :time-zone time-zone
-                                :server-public-key server-public-key
-                                :get-server-public-key get-server-public-key)))
+         (%open (make-instance 'mysql-connection
+                               :host host :port port :user user :password password
+                               :database database :tls tls :tls-verify tls-verify
+                               :tls-ca-file tls-ca-file
+                               :connect-timeout connect-timeout
+                               :read-timeout read-timeout :time-zone time-zone
+                               :server-public-key server-public-key
+                               :get-server-public-key get-server-public-key
+                               :allow-cleartext-password allow-cleartext-password)))
       (retry ()
         :report "Try to connect again."
         nil))))
@@ -468,8 +484,18 @@ A failed connect offers RETRY."
        (disconnect ,var))))
 
 (defmacro %with-command ((connection what) &body body)
-  `(bt2:with-recursive-lock-held ((%lock ,connection))
-     (%with-transport (,connection ,what) ,@body)))
+  "Run one command exchange under the connection lock. An exit that leaves the
+reply unread (any error but an ERR packet that ends it, a timeout, a throw)
+closes the connection, so no later command reads this one's packets (#9)."
+  (let ((c (gensym "C")) (done (gensym "DONE")))
+    `(let ((,c ,connection) (,done nil))
+       (bt2:with-recursive-lock-held ((%lock ,c))
+         (unwind-protect
+              (handler-bind ((mysql-server-error
+                               (lambda (e) (declare (ignore e)) (setf ,done t))))
+                (multiple-value-prog1 (%with-transport (,c ,what) ,@body)
+                  (setf ,done t)))
+           (unless ,done (%drop ,c)))))))
 
 (defun ping (connection)
   "COM_PING. → T, or signals."
