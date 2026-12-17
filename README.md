@@ -29,13 +29,27 @@ The SQL layer is `sql-backend-mysql` in [sql-protocol](https://github.com/egao19
 
 `connect` keys: `:host :port :user :password :database :tls :tls-verify :tls-ca-file :connect-timeout :read-timeout :time-zone :server-public-key :get-server-public-key :allow-cleartext-password`.
 
-TLS: `:tls-verify :auto` (default) checks the server certificate and host name against the OS trust store, except for loopback hosts; `:tls-ca-file` gives your own CA (PEM) for self-signed servers; `:tls-verify nil` turns the check off. `:tls :preferred` still falls back to plain TCP when the server has no TLS: use `:tls :required` where that matters.
+TLS: `:tls-verify :auto` (default) checks the server certificate and host name against the OS trust store, except for loopback hosts; `:required` always checks both; `:verify-ca` checks the chain only, not the host name (libmysqlclient `VERIFY_CA`); `:tls-ca-file` gives your own CA (PEM) for self-signed servers; `:tls-verify nil` turns the check off.
+
+MySQL's auto-generated server certificate names no host, so `:required` fails its name check. Connect to it with its own CA and `:verify-ca`:
+
+```lisp
+(mysql-protocol:connect :host "10.0.0.5" :user "app" :password pw :tls :required
+                        :tls-verify :verify-ca :tls-ca-file "/var/lib/mysql/ca.pem")
+```
+
+`:verify-ca` trusts every certificate that CA issued, for any host. That fits the server's own CA (it signs only that server); never use it with the OS trust store, where any public certificate would pass. `:tls :preferred` still falls back to plain TCP when the server has no TLS: use `:tls :required` where that matters.
 
 TLS goes through `cl-stack-ssl:make-tls-client-stream`. A failed handshake is a `mysql-connection-error` whose `cause` is a `cl-stack-ssl:tls-error` (`ssl-verify-error` for a refused certificate, `tls-handshake-error` for the rest).
 
+Changed in 0.5.0:
+
+- `:tls-verify :verify-ca`: chain only (cl-stack-ssl 3.5.9.20 `:verify :chain`). An unknown `:tls-verify` value is a `type-error` before any I/O.
+- Over TLS, `:connect-timeout` and `:read-timeout` now bound every read and write after the TLS handshake too (login, each command and reply), as on plain TCP. Before, a server that went silent after the TLS upgrade hung the call.
+
 Changed in 0.4.1:
 
-- A host given as an IP address (not loopback) is now checked against the certificate's IP entries. Before, only the chain was checked. A certificate without that IP now fails with `ssl-verify-error`. This hits MySQL's auto-generated server certificate, which names no host: with its `ca.pem` and an IP host, `:tls-verify :required` worked in 0.4.0 and fails now. `:tls-verify nil` connects (no check at all); a chain-only mode waits on cl-stack-ssl#63.
+- A host given as an IP address (not loopback) is now checked against the certificate's IP entries. Before, only the chain was checked. A certificate without that IP now fails with `ssl-verify-error`. This hits MySQL's auto-generated server certificate, which names no host: with its `ca.pem` and an IP host, `:tls-verify :required` worked in 0.4.0 and fails now. `:tls-verify nil` connects (no check at all); since 0.5.0, `:tls-verify :verify-ca` with the `ca.pem` checks the chain.
 - `:tls-ca-file` now keeps the stack TLS defaults (TLS 1.2 floor, ECDHE + AEAD suites). Before, it used a bare OpenSSL context. A server with only older protocols or RSA key exchange is refused; there is no option to allow it.
 
 `mysql_clear_password` (PAM, LDAP) sends the password as is: only over TLS and only with `:allow-cleartext-password t`, else `mysql-auth-error` before the password is written.

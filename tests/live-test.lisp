@@ -174,8 +174,8 @@
   ;; The CI server's certificate is self-signed (auto-generated) and names no
   ;; host: verifying against the OS trust store fails on the chain; against
   ;; its own CA (MYSQL_TEST_CA_FILE) the chain passes and 127.0.0.1, an IP
-  ;; literal, is checked against the certificate's IP entries, so it fails on
-  ;; the name (0.4.1). Chain-only needs cl-stack-ssl#63.
+  ;; literal, is checked against the certificate's IP entries, so :required
+  ;; fails on the name (0.4.1) and :verify-ca, chain only, connects (0.5.0).
   (with-live (probe)
     (if (not (connection-tls-p probe))
         (skip "server offers no TLS")
@@ -191,6 +191,10 @@
                   (ok (typep e 'cl-stack-ssl:ssl-verify-error)
                       "its own CA: the chain passes, the IP host is not named")
                   (ok (and (typep e 'cl-stack-ssl:tls-error)
-                           (search "does not name" (cl-stack-ssl:tls-error-reason e)))))))
+                           (search "does not name" (cl-stack-ssl:tls-error-reason e))))
+                  (ok (null (cause :tls t :tls-verify :verify-ca :tls-ca-file ca))
+                      ":verify-ca with its own CA: connects (chain only, #13)")
+                  (ok (typep (cause :tls t :tls-verify :verify-ca) 'cl-stack-ssl:ssl-verify-error)
+                      ":verify-ca, OS trust store: self-signed refused"))))
           (with-live (c :tls t :tls-verify nil)
             (ok (connection-tls-p c) ":tls-verify nil connects"))))))
