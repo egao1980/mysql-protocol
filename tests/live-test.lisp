@@ -171,18 +171,26 @@
             (ok (ping c)))))))
 
 (deftest live-tls-verify
-  ;; The CI server's certificate is self-signed (auto-generated): verifying
-  ;; against the OS trust store fails; against its own CA (MYSQL_TEST_CA_FILE)
-  ;; it passes. 127.0.0.1 is an IP literal: chain check, no host name.
+  ;; The CI server's certificate is self-signed (auto-generated) and names no
+  ;; host: verifying against the OS trust store fails on the chain; against
+  ;; its own CA (MYSQL_TEST_CA_FILE) the chain passes and 127.0.0.1, an IP
+  ;; literal, is checked against the certificate's IP entries, so it fails on
+  ;; the name (0.4.1). Chain-only needs cl-stack-ssl#63.
   (with-live (probe)
     (if (not (connection-tls-p probe))
         (skip "server offers no TLS")
-        (progn
-          (ok (signals (apply #'connect (live-args :tls t :tls-verify :required))
-                       'mysql-connection-error)
+        (flet ((cause (&rest keys)
+                 (handler-case (progn (disconnect (apply #'connect (apply #'live-args keys))) nil)
+                   (mysql-connection-error (e) (mysql-connection-error-cause e)))))
+          (ok (typep (cause :tls t :tls-verify :required) 'cl-stack-ssl:ssl-verify-error)
               "self-signed: refused")
           (let ((ca (%env "MYSQL_TEST_CA_FILE" nil)))
             (if (null ca)
                 (skip "MYSQL_TEST_CA_FILE not set")
-                (with-live (c :tls t :tls-verify :required :tls-ca-file ca)
-                  (ok (connection-tls-p c) "verified with the server's CA"))))))))
+                (let ((e (cause :tls t :tls-verify :required :tls-ca-file ca)))
+                  (ok (typep e 'cl-stack-ssl:ssl-verify-error)
+                      "its own CA: the chain passes, the IP host is not named")
+                  (ok (and (typep e 'cl-stack-ssl:tls-error)
+                           (search "does not name" (cl-stack-ssl:tls-error-reason e)))))))
+          (with-live (c :tls t :tls-verify nil)
+            (ok (connection-tls-p c) ":tls-verify nil connects"))))))

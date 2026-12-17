@@ -72,7 +72,7 @@ default cursor)."))
          (handler-case
              (when (and stream (not (eq stream socket)))
                (close stream :abort t))
-           ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil))
+           ((or stream-error usocket:socket-error cl-stack-ssl:cl+ssl-error) () nil))
       (handler-case
           (when socket (close socket :abort t))
         ((or stream-error usocket:socket-error) () nil)))))
@@ -85,7 +85,8 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
        (handler-case (progn ,@body)
          ((or io-socket:io-timeout io-socket:io-socket-error
               usocket:socket-error usocket:ns-error stream-error end-of-file
-              cl+ssl::cl+ssl-error cl+ssl::hostname-verification-error
+              ;; handshake failures (TLS-ERROR) and cl+ssl's own on reads and writes
+              cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
               #+sbcl sb-bsd-sockets:socket-error
               #+sbcl sb-bsd-sockets:name-service-error
               #+sbcl sb-sys:deadline-timeout)
@@ -215,29 +216,24 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
            (%ip-literal-p host))))
 
 (defun %effective-verify (tls-verify host)
-  "cl+ssl :verify for TLS-VERIFY: :AUTO verifies (:REQUIRED) unless HOST is
+  "cl-stack-ssl :verify for TLS-VERIFY: :AUTO verifies (:REQUIRED) unless HOST is
 loopback (#4)."
   (if (eq tls-verify :auto)
       (if (%loopback-p host) nil :required)
       tls-verify))
 
 (defun %start-tls (connection)
+  "Wrap the socket in TLS (cl-stack-ssl): the stack's TLS defaults, and the
+host name (an IP literal: the certificate's IP entries) checked unless
+TLS-VERIFY says NIL."
   (with-slots (host tls-verify tls-ca-file) connection
     (let* ((socket (%socket connection))
            (raw (or (io-socket:deadline-stream-fd socket)
-                    (usocket:socket-stream (io-socket:deadline-stream-socket socket))))
-           (open (lambda ()
-                   (apply #'cl+ssl:make-ssl-client-stream raw
-                          :verify (%effective-verify tls-verify host)
-                          (unless (%ip-literal-p host) (list :hostname host)))))
-           (tls (if tls-ca-file
-                    (cl+ssl:with-global-context
-                        ((cl+ssl:make-context
-                          :verify-location (uiop:native-namestring tls-ca-file))
-                         :auto-free-p t)
-                      (funcall open))
-                    (funcall open))))
-      (setf (%stream connection) tls
+                    (usocket:socket-stream (io-socket:deadline-stream-socket socket)))))
+      (setf (%stream connection)
+            (cl-stack-ssl:make-tls-client-stream raw :hostname host
+                                                     :verify (%effective-verify tls-verify host)
+                                                     :ca-file tls-ca-file)
             (%tls-p connection) t))))
 
 (defun %client-capabilities (server-caps database tls)
@@ -435,11 +431,14 @@ needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
   "Open a MySQL / MariaDB session. → MYSQL-CONNECTION.
  - TLS: NIL (never), :PREFERRED (default: when the server offers it, like the
    mysql CLI), T or :REQUIRED. TLS-VERIFY: :AUTO (default) checks the
-   certificate and host name against the OS trust store unless HOST is
-   loopback (localhost, 127.x, ::1); else cl+ssl's :verify (NIL: no check,
-   :OPTIONAL, :REQUIRED). TLS-CA-FILE (PEM) replaces the trust store, for
-   self-signed or private-CA servers. :PREFERRED still falls back to plain
-   TCP when the server offers no TLS: use :TLS :REQUIRED against strippers.
+   certificate chain and host name (an IP address: the certificate's IP
+   entries) against the OS trust store unless HOST is loopback (localhost,
+   127.x, ::1); else cl-stack-ssl's :verify (NIL: no check, :OPTIONAL,
+   :REQUIRED). TLS-CA-FILE (PEM) replaces the trust store, for self-signed or
+   private-CA servers; the stack's TLS defaults (TLS 1.2 floor, ECDHE + AEAD)
+   apply either way. :PREFERRED still falls back to plain TCP when the server
+   offers no TLS: use :TLS :REQUIRED against strippers. A failed TLS handshake
+   is a MYSQL-CONNECTION-ERROR whose CAUSE is a CL-STACK-SSL:TLS-ERROR.
  - CONNECT-TIMEOUT bounds connect + handshake; READ-TIMEOUT is the idle window
    of each later read (NIL: none — long queries are fine).
  - TIME-ZONE sets the session time_zone (default \"+00:00\", so TIMESTAMP values

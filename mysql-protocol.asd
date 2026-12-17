@@ -1,9 +1,9 @@
 (defsystem "mysql-protocol"
-  :version "0.4.0"
+  :version "0.4.1"
   :description "Pure-Lisp MySQL / MariaDB client: handshake, caching_sha2_password + mysql_native_password, TLS (cl-stack-ssl), text and binary protocol, prepared statements"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "io-socket" "0.2.0") "usocket" "cl-stack-ssl"
+  :depends-on ((:version "io-socket" "0.2.0") "usocket" (:version "cl-stack-ssl" "3.5.9.19")
                "bordeaux-threads"
                (:version "encoding-protocol" "0.3.0")
                (:version "crypto-protocol" "0.9.1")
@@ -29,6 +29,10 @@
                (:file "live-test")
                (:file "parity-test")
                (:file "fake-server-test")
+               (:file "tls-test")
+               (:file "hygiene-test")
+               (:module "certs" :components ((:static-file "server.crt") (:static-file "server.key")
+                                             (:static-file "other-host.crt") (:static-file "other-host.key")))
                (:static-file "parity/pymysql.sexp"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)

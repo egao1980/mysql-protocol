@@ -1,0 +1,104 @@
+(in-package #:mysql-protocol/tests)
+
+;;; TLS upgrade (#12) against the loopback fake server: HandshakeV10 with
+;;; CLIENT_SSL, the SSLRequest, then a cl+ssl server on the same socket.
+;;; tests/certs: server.crt (CN and SAN localhost, SAN IP 127.0.0.1;
+;;; cl-stack-ssl's test certificate) and other-host.crt (SAN DNS
+;;; db.example.org only), both self-signed, each its own CA file.
+
+(defun %cert (name)
+  (namestring (asdf:system-relative-pathname "mysql-protocol" (format nil "tests/certs/~a" name))))
+
+(defun %raw (s)
+  (or (io-socket:deadline-stream-fd s)
+      (usocket:socket-stream (io-socket:deadline-stream-socket s))))
+
+(defun %tls-greeting ()
+  (%greeting "mysql_native_password"
+             :caps (logior mysql-protocol::+client-long-password+
+                           mysql-protocol::+client-protocol-41+
+                           mysql-protocol::+client-transactions+
+                           mysql-protocol::+client-secure-connection+
+                           mysql-protocol::+client-plugin-auth+
+                           mysql-protocol::+client-ssl+)))
+
+(defun %tls-server (&key (cert "server") context)
+  "Script: greet with CLIENT_SSL, take the SSLRequest, serve TLS with CERT
+(.crt / .key) on CONTEXT when given, then log in and drain."
+  (lambda (s)
+    (%send s 0 (%tls-greeting))
+    (%recv s)
+    (flet ((serve ()
+             (let ((tls (cl+ssl:make-ssl-server-stream
+                         (%raw s) :certificate (%cert (format nil "~a.crt" cert))
+                                  :key (%cert (format nil "~a.key" cert)))))
+               (unwind-protect
+                    (progn (%recv tls)
+                           (%send tls 3 +ok+)
+                           (loop while (%recv tls)))
+                 (ignore-errors (close tls))))))
+      (if context
+          (cl+ssl:with-global-context (context) (serve))
+          (serve)))))
+
+(defun %plain-after-ssl-request (s)
+  "Script: offer TLS, then answer the ClientHello in plain text."
+  (%send s 0 (%tls-greeting))
+  (%recv s)
+  (write-sequence (%bytes "HTTP/1.0 400 Bad" 13 10 13 10) s)
+  (force-output s))
+
+(defun %tls-connect (server &rest keys)
+  "Connect over TLS to SERVER (a script) with KEYS. → T when the session was
+TLS, or the MYSQL-CONNECTION-ERROR."
+  (with-fake-server (port) server
+    (handler-case
+        (let ((c (apply #'connect :host "127.0.0.1" :port port :user "app"
+                                  :password "S3cr3t-pw!" :time-zone nil
+                                  :connect-timeout 5 :tls :required keys)))
+          (prog1 (connection-tls-p c) (disconnect c)))
+      (mysql-connection-error (e) e))))
+
+(defun %tls-cause (result)
+  (and (typep result 'mysql-connection-error) (mysql-connection-error-cause result)))
+
+(deftest tls-good-chain-and-ip-host
+  (ok (eq t (%tls-connect (%tls-server) :tls-verify :required
+                                        :tls-ca-file (%cert "server.crt")))
+      "CA file, 127.0.0.1 in the certificate's IP entries"))
+
+(deftest tls-ip-host-is-checked
+  (let* ((e (%tls-connect (%tls-server :cert "other-host") :tls-verify :required
+                          :tls-ca-file (%cert "other-host.crt")))
+         (cause (%tls-cause e)))
+    (ok (typep cause 'cl-stack-ssl:ssl-verify-error)
+        "a trusted chain for another name: refused")
+    (ok (equal "127.0.0.1" (and cause (cl-stack-ssl:tls-error-hostname cause))))
+    (ng (search "S3cr3t" (princ-to-string e)) "no password in the error")))
+
+(deftest tls-untrusted-chain
+  (let ((cause (%tls-cause (%tls-connect (%tls-server) :tls-verify :required))))
+    (ok (typep cause 'cl-stack-ssl:ssl-verify-error) "OS trust store: self-signed refused")))
+
+(deftest tls-verify-off-when-asked
+  (ok (eq t (%tls-connect (%tls-server) :tls-verify nil)) ":tls-verify nil")
+  (ok (eq t (%tls-connect (%tls-server))) ":auto on loopback: no check (#4)"))
+
+(deftest tls-non-tls-peer
+  (let ((cause (%tls-cause (%tls-connect #'%plain-after-ssl-request :tls-verify :required
+                                         :tls-ca-file (%cert "server.crt")))))
+    (ok (typep cause 'cl-stack-ssl:tls-handshake-error))
+    (ok (typep (and cause (cl-stack-ssl:tls-error-cause cause)) 'cl-stack-ssl:cl+ssl-error)
+        "cl+ssl's condition is kept")))
+
+(deftest tls-ca-file-keeps-stack-defaults
+  ;; A server with only TLS 1.2 and RSA key exchange: the stack defaults
+  ;; (TLS 1.2 floor, ECDHE suites) refuse it, with a CA file too.
+  (let ((ctx (cl+ssl:make-context :verify-mode cl+ssl:+ssl-verify-none+
+                                  :cipher-list "AES128-GCM-SHA256")))
+    (cl-stack-ssl:ssl-ctx-set-max-proto-version ctx cl-stack-ssl:+tls1-2-version+)
+    (unwind-protect
+         (ok (typep (%tls-cause (%tls-connect (%tls-server :context ctx) :tls-verify :required
+                                              :tls-ca-file (%cert "server.crt")))
+                    'cl-stack-ssl:tls-handshake-error))
+      (cl+ssl:ssl-ctx-free ctx))))
