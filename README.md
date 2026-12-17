@@ -27,9 +27,11 @@ The SQL layer is `sql-backend-mysql` in [sql-protocol](https://github.com/egao19
 
 `execute` without params runs `query` (text protocol); with params it prepares, executes and closes. Both return `(values result more-results)`. A `mysql-result` has `result-columns`, `result-rows` (simple-vectors), `result-affected-rows`, `result-last-insert-id`, `result-warnings`.
 
-`connect` keys: `:host :port :user :password :database :tls :tls-verify :tls-ca-file :connect-timeout :read-timeout :time-zone :server-public-key :get-server-public-key`.
+`connect` keys: `:host :port :user :password :database :tls :tls-verify :tls-ca-file :connect-timeout :read-timeout :time-zone :server-public-key :get-server-public-key :allow-cleartext-password`.
 
 TLS: `:tls-verify :auto` (default) checks the server certificate and host name against the OS trust store, except for loopback hosts; `:tls-ca-file` gives your own CA (PEM) for self-signed servers; `:tls-verify nil` turns the check off. `:tls :preferred` still falls back to plain TCP when the server has no TLS: use `:tls :required` where that matters.
+
+`mysql_clear_password` (PAM, LDAP) sends the password as is: only over TLS and only with `:allow-cleartext-password t`, else `mysql-auth-error` before the password is written.
 
 ## Values
 
@@ -40,7 +42,7 @@ TLS: `:tls-verify :auto` (default) checks the server certificate and host name a
 | FLOAT / DOUBLE | single-float / double-float |
 | DATE / DATETIME / TIME | `stack-datetime` date / moment / duration |
 | TIMESTAMP | zoned-moment at the session offset (`:time-zone`, default `+00:00`); moment if `:time-zone nil` |
-| zero dates (`0000-00-00`) | the text |
+| zero or invalid dates (`0000-00-00`, `2024-00-15`, `2024-02-30`) | the text |
 | BIT | non-negative integer |
 | CHAR / VARCHAR / TEXT / ENUM / SET | string |
 | JSON | string, or `(funcall *json-decoder* text)` |
@@ -51,7 +53,7 @@ Parameters: integer (up to unsigned 64-bit), ratio (DECIMAL), float, string, oct
 
 ## Conditions
 
-`mysql-error` → `mysql-server-error` (code, sqlstate; connection stays usable), `mysql-connection-error` (cause; connection closed), `mysql-auth-error`, `mysql-protocol-error`. `connect` offers `retry`.
+`mysql-error` → `mysql-server-error` (code, sqlstate; connection stays usable), `mysql-connection-error` (cause; connection closed), `mysql-auth-error`, `mysql-protocol-error` (cause, e.g. a value that does not decode; connection closed). Any exit that leaves a reply unread (error, timeout, throw) closes the connection; an ERR packet does not. `connect` offers `retry`.
 
 ## Limits
 

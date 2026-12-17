@@ -63,6 +63,7 @@
    #:column-binary-p
    ;; values
    #:*json-decoder*
-   #:escape-string))
+   #:escape-string
+   #:mysql-protocol-error-cause))
 
 (in-package #:mysql-protocol)

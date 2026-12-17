@@ -170,22 +170,32 @@
         (if (zerop k) 0 (* (parse-integer digits) (expt 10 (- 9 k)))))
       0))
 
-(defun %zero-date-text-p (s)
-  (and (>= (length s) 10) (string= "0000-00-00" s :end2 10)))
+(defun %calendar-date-p (y mo d)
+  "Y-MO-D is a real Gregorian date: no zero part, the day within the month.
+MySQL also returns zero dates, zero months or days (no NO_ZERO_IN_DATE) and
+days past the month's end (ALLOW_INVALID_DATES); those stay text (#10)."
+  (and (plusp y) (<= 1 mo 12)
+       (<= 1 d (stack-datetime:days-in-gregorian-month y mo))))
 
 (defun parse-date-text (s)
-  (if (%zero-date-text-p s)
-      s
-      (stack-datetime:make-date (%digits s 0 4) (%digits s 5 7) (%digits s 8 10))))
+  "YYYY-MM-DD → date, or the text itself for a zero or invalid date (as the
+binary protocol does)."
+  (let ((y (%digits s 0 4)) (mo (%digits s 5 7)) (d (%digits s 8 10)))
+    (if (%calendar-date-p y mo d)
+        (stack-datetime:make-date y mo d)
+        s)))
 
 (defun parse-datetime-text (s)
-  "→ moment (or the text for a zero date)."
-  (if (or (%zero-date-text-p s) (< (length s) 19))
-      (if (< (length s) 19) (parse-date-text s) s)
-      (stack-datetime:make-moment
-       (stack-datetime:make-date (%digits s 0 4) (%digits s 5 7) (%digits s 8 10))
-       (stack-datetime:make-time-of-day (%digits s 11 13) (%digits s 14 16)
-                                        (%digits s 17 19) (%fraction-nanos s 19)))))
+  "→ moment, or the text itself for a zero or invalid date."
+  (if (< (length s) 19)
+      (parse-date-text s)
+      (let ((y (%digits s 0 4)) (mo (%digits s 5 7)) (d (%digits s 8 10)))
+        (if (%calendar-date-p y mo d)
+            (stack-datetime:make-moment
+             (stack-datetime:make-date y mo d)
+             (stack-datetime:make-time-of-day (%digits s 11 13) (%digits s 14 16)
+                                              (%digits s 17 19) (%fraction-nanos s 19)))
+            s))))
 
 (defun parse-time-text (s)
   "[-]HHH:MM:SS[.ffffff] → duration."
@@ -254,8 +264,8 @@
   (first (stack-binary:unpack (if (= size 4) "<f" "<d") (read-bytes r size))))
 
 (defun %read-binary-date (r with-time)
-  "DATE / DATETIME / TIMESTAMP binary: length then fields. → date, moment or
-zero-date text."
+  "DATE / DATETIME / TIMESTAMP binary: length then fields. → date, moment or,
+for a zero or invalid date, its text."
   (let ((n (read-u8 r)))
     (if (zerop n)
         (if with-time "0000-00-00 00:00:00" "0000-00-00")
@@ -264,7 +274,7 @@ zero-date text."
                (mi (if (>= n 7) (read-u8 r) 0))
                (s (if (>= n 7) (read-u8 r) 0))
                (us (if (>= n 11) (read-uint r 4) 0)))
-          (cond ((or (zerop y) (zerop mo) (zerop d))
+          (cond ((not (%calendar-date-p y mo d))
                  (if with-time
                      (format nil "~4,'0d-~2,'0d-~2,'0d ~2,'0d:~2,'0d:~2,'0d" y mo d h mi s)
                      (format nil "~4,'0d-~2,'0d-~2,'0d" y mo d)))

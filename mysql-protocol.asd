@@ -1,5 +1,5 @@
 (defsystem "mysql-protocol"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "Pure-Lisp MySQL / MariaDB client: handshake, caching_sha2_password + mysql_native_password, TLS (cl-stack-ssl), text and binary protocol, prepared statements"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -28,6 +28,7 @@
                (:file "codec-test")
                (:file "live-test")
                (:file "parity-test")
+               (:file "fake-server-test")
                (:static-file "parity/pymysql.sexp"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)

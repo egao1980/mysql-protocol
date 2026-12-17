@@ -15,9 +15,15 @@
   (:documentation "Transport failure: refused / reset socket, timeout, TLS. The
 connection is closed when this is signalled."))
 
-(define-condition mysql-protocol-error (mysql-error) ()
-  (:documentation "A packet the client cannot parse, or an unsupported feature
-(LOCAL INFILE, an unknown auth plugin). The connection is closed."))
+(define-condition mysql-protocol-error (mysql-error)
+  ((cause :initarg :cause :initform nil :reader mysql-protocol-error-cause))
+  (:report (lambda (c s)
+             (format s "MySQL protocol error~@[: ~a~]~@[ (~a)~]"
+                     (mysql-error-message c)
+                     (mysql-protocol-error-cause c))))
+  (:documentation "A packet the client cannot parse or decode (CAUSE: the
+underlying condition, e.g. invalid UTF-8 or a *JSON-DECODER* error), or an
+unsupported feature (LOCAL INFILE). The connection is closed."))
 
 (define-condition mysql-auth-error (mysql-error) ()
   (:documentation "Client-side authentication failure (e.g. caching_sha2_password

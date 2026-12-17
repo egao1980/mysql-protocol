@@ -38,12 +38,23 @@
       (parse-eof-packet connection eof))
     cols))
 
+(defmacro %decoding ((column) &body body)
+  "Run BODY; an error from decoding COLUMN's value (invalid UTF-8, a bad number,
+a *JSON-DECODER* failure) becomes MYSQL-PROTOCOL-ERROR with the cause (#9)."
+  `(handler-bind ((error (lambda (e)
+                           (unless (typep e 'mysql-error)
+                             (error 'mysql-protocol-error
+                                    :message (format nil "cannot decode column ~a"
+                                                     (column-name ,column))
+                                    :cause e)))))
+     ,@body))
+
 (defun %parse-text-row (payload columns tz)
   (let ((r (make-reader payload))
         (row (make-array (length columns))))
     (loop for col in columns
           for i from 0
-          do (setf (svref row i) (decode-text-value col (read-lenenc-bytes r) tz)))
+          do (setf (svref row i) (%decoding (col) (decode-text-value col (read-lenenc-bytes r) tz))))
     row))
 
 (defun %parse-binary-row (payload columns tz)
@@ -57,7 +68,7 @@
           do (setf (svref row i)
                    (if (logbitp (mod bit 8) (aref bitmap (floor bit 8)))
                        nil
-                       (decode-binary-value col r tz))))
+                       (%decoding (col) (decode-binary-value col r tz)))))
     row))
 
 (defun %read-one-result (connection binary)
