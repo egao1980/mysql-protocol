@@ -101,8 +101,42 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
   (or (%stream connection)
       (error 'mysql-connection-error :message "connection is closed")))
 
-(defun %read-exactly (stream buf)
-  (let ((n (read-sequence buf stream)))
+(defconstant +tls-chunk+ 65536
+  "Octets read or written over TLS under one idle window.")
+
+(defun %tls-window (connection direction)
+  "Over TLS, the socket's idle window for DIRECTION (:READ or :WRITE), in
+seconds, else NIL. cl+ssl reads and writes the raw descriptor, which the
+deadline-stream's windows do not bound, so each TLS transfer runs under
+WITH-IO-DEADLINE of that window instead (#15)."
+  (let ((socket (%socket connection)))
+    (when (and socket (connection-tls-p connection))
+      (if (eq direction :read)
+          (io-socket:deadline-stream-read-timeout socket)
+          (io-socket:deadline-stream-write-timeout socket)))))
+
+(defun %transfer (connection direction fn start end)
+  "Call FN on [START, END): at once on a plain socket (its own windows
+apply), in +TLS-CHUNK+ pieces each under the idle window over TLS. FN takes a
+chunk's START and END and returns the octets it moved; fewer ends the
+transfer. → the position reached."
+  (let ((window (%tls-window connection direction)))
+    (if (null window)
+        (+ start (funcall fn start end))
+        (loop while (< start end)
+              do (let* ((stop (min end (+ start +tls-chunk+)))
+                        (moved (io-socket:with-io-deadline (window)
+                                 (funcall fn start stop))))
+                   (incf start moved)
+                   (when (< start stop)
+                     (return start)))
+              finally (return start)))))
+
+(defun %read-exactly (connection stream buf)
+  (let ((n (%transfer connection :read
+                      (lambda (start end)
+                        (- (read-sequence buf stream :start start :end end) start))
+                      0 (length buf))))
     (when (< n (length buf))
       (error 'end-of-file :stream stream))
     buf))
@@ -113,11 +147,11 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
         (header (make-array 4 :element-type '(unsigned-byte 8)))
         (parts '()))
     (loop
-      (%read-exactly stream header)
+      (%read-exactly connection stream header)
       (let* ((len (logior (aref header 0) (ash (aref header 1) 8) (ash (aref header 2) 16)))
              (body (make-array len :element-type '(unsigned-byte 8))))
         (setf (%seq connection) (logand #xff (1+ (aref header 3))))
-        (%read-exactly stream body)
+        (%read-exactly connection stream body)
         (push body parts)
         (when (< len +max-packet+)
           (return))))
@@ -128,24 +162,32 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
             (write-bytes w p))))))
 
 (defun %write-packet (connection payload)
-  "Frame PAYLOAD (split at 16 MiB) with the next sequence ids and flush."
+  "Frame PAYLOAD (split at 16 MiB) with the next sequence ids and flush.
+Over TLS each piece runs under the write window (#15)."
   (let ((stream (%stream-or-error connection))
         (header (make-array 4 :element-type '(unsigned-byte 8)))
         (start 0)
         (n (length payload)))
-    (loop
-      (let ((len (min +max-packet+ (- n start))))
-        (setf (aref header 0) (ldb (byte 8 0) len)
-              (aref header 1) (ldb (byte 8 8) len)
-              (aref header 2) (ldb (byte 8 16) len)
-              (aref header 3) (%seq connection))
-        (setf (%seq connection) (logand #xff (1+ (%seq connection))))
-        (write-sequence header stream)
-        (write-sequence payload stream :start start :end (+ start len))
-        (incf start len)
-        (when (< len +max-packet+)
-          (return))))
-    (force-output stream)))
+    (flet ((put (octets start end)
+             (%transfer connection :write
+                        (lambda (s e) (write-sequence octets stream :start s :end e) (- e s))
+                        start end)))
+      (loop
+        (let ((len (min +max-packet+ (- n start))))
+          (setf (aref header 0) (ldb (byte 8 0) len)
+                (aref header 1) (ldb (byte 8 8) len)
+                (aref header 2) (ldb (byte 8 16) len)
+                (aref header 3) (%seq connection))
+          (setf (%seq connection) (logand #xff (1+ (%seq connection))))
+          (put header 0 4)
+          (put payload start (+ start len))
+          (incf start len)
+          (when (< len +max-packet+)
+            (return))))
+      (let ((window (%tls-window connection :write)))
+        (if window
+            (io-socket:with-io-deadline (window) (force-output stream))
+            (force-output stream))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Generic packets
@@ -217,10 +259,11 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
 
 (defun %effective-verify (tls-verify host)
   "cl-stack-ssl :verify for TLS-VERIFY: :AUTO verifies (:REQUIRED) unless HOST is
-loopback (#4)."
-  (if (eq tls-verify :auto)
-      (if (%loopback-p host) nil :required)
-      tls-verify))
+loopback (#4); :VERIFY-CA checks the chain only (:CHAIN, #13)."
+  (case tls-verify
+    (:auto (if (%loopback-p host) nil :required))
+    (:verify-ca :chain)
+    (t tls-verify)))
 
 (defun %start-tls (connection)
   "Wrap the socket in TLS (cl-stack-ssl): the stack's TLS defaults, and the
@@ -439,14 +482,19 @@ needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
    mysql CLI), T or :REQUIRED. TLS-VERIFY: :AUTO (default) checks the
    certificate chain and host name (an IP address: the certificate's IP
    entries) against the OS trust store unless HOST is loopback (localhost,
-   127.x, ::1); else cl-stack-ssl's :verify (NIL: no check, :OPTIONAL,
-   :REQUIRED). TLS-CA-FILE (PEM) replaces the trust store, for self-signed or
-   private-CA servers; the stack's TLS defaults (TLS 1.2 floor, ECDHE + AEAD)
-   apply either way. :PREFERRED still falls back to plain TCP when the server
+   127.x, ::1); :REQUIRED always does; :VERIFY-CA (libmysqlclient VERIFY_CA)
+   checks the chain only, not the host name; :OPTIONAL checks a certificate
+   only when sent; NIL checks nothing. TLS-CA-FILE (PEM) replaces the trust
+   store, for self-signed or private-CA servers; the stack's TLS defaults (TLS
+   1.2 floor, ECDHE + AEAD) apply either way. :VERIFY-CA trusts every
+   certificate the CA issued: use it with the server's own CA (MySQL's
+   auto-generated ca.pem, whose server certificate names no host), not with
+   the OS trust store. :PREFERRED still falls back to plain TCP when the server
    offers no TLS: use :TLS :REQUIRED against strippers. A failed TLS handshake
    is a MYSQL-CONNECTION-ERROR whose CAUSE is a CL-STACK-SSL:TLS-ERROR.
  - CONNECT-TIMEOUT bounds connect + handshake; READ-TIMEOUT is the idle window
-   of each later read (NIL: none — long queries are fine).
+   of each later read (NIL: none — long queries are fine). Over TLS too: each
+   TLS read and write waits at most that window (#15).
  - TIME-ZONE sets the session time_zone (default \"+00:00\", so TIMESTAMP values
    are UTC zoned-moments); NIL keeps the server's.
  - caching_sha2_password full auth without TLS encrypts the password to the
@@ -457,6 +505,7 @@ needs the server's RSA key: connect with :tls, :server-public-key (PEM), or
    (PAM, LDAP) have the password, over TLS only. Default NIL: MYSQL-AUTH-ERROR
    before the password is sent, like libmysqlclient's ENABLE_CLEARTEXT_PLUGIN.
 A failed connect offers RETRY."
+  (check-type tls-verify (member :auto :required :verify-ca :optional nil))
   (loop
     (restart-case
         (return
