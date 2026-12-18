@@ -42,6 +42,8 @@ MySQL's auto-generated server certificate names no host, so `:required` fails it
 
 TLS goes through `cl-stack-ssl:make-tls-client-stream`. A failed handshake is a `mysql-connection-error` whose `cause` is a `cl-stack-ssl:tls-error` (`ssl-verify-error` for a refused certificate, `tls-handshake-error` for the rest).
 
+In 0.5.1 TLS keeps the same deadline stream as plain TCP. On SBCL, CCL and ECL a stalled TLS operation closes the connection. `mysql-connection-error-cause` carries the original `io-socket:io-read-timeout` or `io-socket:io-write-timeout`.
+
 Changed in 0.5.0:
 
 - `:tls-verify :verify-ca`: chain only (cl-stack-ssl 3.5.9.20 `:verify :chain`). An unknown `:tls-verify` value is a `type-error` before any I/O.

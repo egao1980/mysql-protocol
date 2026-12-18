@@ -86,10 +86,7 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
          ((or io-socket:io-timeout io-socket:io-socket-error
               usocket:socket-error usocket:ns-error stream-error end-of-file
               ;; handshake failures (TLS-ERROR) and cl+ssl's own on reads and writes
-              cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
-              #+sbcl sb-bsd-sockets:socket-error
-              #+sbcl sb-bsd-sockets:name-service-error
-              #+sbcl sb-sys:deadline-timeout)
+              cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error)
              (,e)
            (%drop ,c)
            (error 'mysql-connection-error
@@ -101,45 +98,10 @@ MYSQL-CONNECTION-ERROR (CAUSE = the original condition)."
   (or (%stream connection)
       (error 'mysql-connection-error :message "connection is closed")))
 
-(defconstant +tls-chunk+ 65536
-  "Octets read or written over TLS under one idle window.")
-
-(defun %tls-window (connection direction)
-  "Over TLS, the socket's idle window for DIRECTION (:READ or :WRITE), in
-seconds, else NIL. cl+ssl reads and writes the raw descriptor, which the
-deadline-stream's windows do not bound, so each TLS transfer runs under
-WITH-IO-DEADLINE of that window instead (#15)."
-  (let ((socket (%socket connection)))
-    (when (and socket (connection-tls-p connection))
-      (if (eq direction :read)
-          (io-socket:deadline-stream-read-timeout socket)
-          (io-socket:deadline-stream-write-timeout socket)))))
-
-(defun %transfer (connection direction fn start end)
-  "Call FN on [START, END): at once on a plain socket (its own windows
-apply), in +TLS-CHUNK+ pieces each under the idle window over TLS. FN takes a
-chunk's START and END and returns the octets it moved; fewer ends the
-transfer. → the position reached."
-  (let ((window (%tls-window connection direction)))
-    (if (null window)
-        (+ start (funcall fn start end))
-        (loop while (< start end)
-              do (let* ((stop (min end (+ start +tls-chunk+)))
-                        (moved (io-socket:with-io-deadline (window)
-                                 (funcall fn start stop))))
-                   (incf start moved)
-                   (when (< start stop)
-                     (return start)))
-              finally (return start)))))
-
-(defun %read-exactly (connection stream buf)
-  (let ((n (%transfer connection :read
-                      (lambda (start end)
-                        (- (read-sequence buf stream :start start :end end) start))
-                      0 (length buf))))
-    (when (< n (length buf))
-      (error 'end-of-file :stream stream))
-    buf))
+(defun %read-exactly (stream buf)
+  (unless (= (length buf) (io-socket:with-tls-io (read-sequence buf stream)))
+    (error 'end-of-file :stream stream))
+  buf)
 
 (defun %read-packet (connection)
   "Next payload (octets), joining 16 MiB continuation packets."
@@ -147,11 +109,11 @@ transfer. → the position reached."
         (header (make-array 4 :element-type '(unsigned-byte 8)))
         (parts '()))
     (loop
-      (%read-exactly connection stream header)
+      (%read-exactly stream header)
       (let* ((len (logior (aref header 0) (ash (aref header 1) 8) (ash (aref header 2) 16)))
              (body (make-array len :element-type '(unsigned-byte 8))))
         (setf (%seq connection) (logand #xff (1+ (aref header 3))))
-        (%read-exactly connection stream body)
+        (%read-exactly stream body)
         (push body parts)
         (when (< len +max-packet+)
           (return))))
@@ -162,32 +124,22 @@ transfer. → the position reached."
             (write-bytes w p))))))
 
 (defun %write-packet (connection payload)
-  "Frame PAYLOAD (split at 16 MiB) with the next sequence ids and flush.
-Over TLS each piece runs under the write window (#15)."
+  "Frame PAYLOAD with successive sequence ids and flush. An exact multiple
+of the maximum packet length needs an empty final packet."
   (let ((stream (%stream-or-error connection))
-        (header (make-array 4 :element-type '(unsigned-byte 8)))
-        (start 0)
-        (n (length payload)))
-    (flet ((put (octets start end)
-             (%transfer connection :write
-                        (lambda (s e) (write-sequence octets stream :start s :end e) (- e s))
-                        start end)))
-      (loop
-        (let ((len (min +max-packet+ (- n start))))
-          (setf (aref header 0) (ldb (byte 8 0) len)
-                (aref header 1) (ldb (byte 8 8) len)
-                (aref header 2) (ldb (byte 8 16) len)
-                (aref header 3) (%seq connection))
-          (setf (%seq connection) (logand #xff (1+ (%seq connection))))
-          (put header 0 4)
-          (put payload start (+ start len))
-          (incf start len)
-          (when (< len +max-packet+)
-            (return))))
-      (let ((window (%tls-window connection :write)))
-        (if window
-            (io-socket:with-io-deadline (window) (force-output stream))
-            (force-output stream))))))
+        (header (make-array 4 :element-type '(unsigned-byte 8))))
+    (loop for start from 0 by +max-packet+
+          for len = (min +max-packet+ (- (length payload) start))
+          do (setf (aref header 0) (ldb (byte 8 0) len)
+                   (aref header 1) (ldb (byte 8 8) len)
+                   (aref header 2) (ldb (byte 8 16) len)
+                   (aref header 3) (%seq connection)
+                   (%seq connection) (logand #xff (1+ (%seq connection))))
+             (io-socket:with-tls-io (write-sequence header stream))
+             (io-socket:with-tls-io
+                 (write-sequence payload stream :start start :end (+ start len)))
+          until (< len +max-packet+))
+    (io-socket:with-tls-io (force-output stream))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Generic packets
@@ -266,24 +218,20 @@ loopback (#4); :VERIFY-CA checks the chain only (:CHAIN, #13)."
     (t tls-verify)))
 
 (defun %start-tls (connection)
-  "Wrap the socket in TLS (cl-stack-ssl): the stack's TLS defaults, and the
-host name (an IP literal: the certificate's IP entries) checked unless
-TLS-VERIFY says NIL. The handshake runs under WITH-IO-DEADLINE of
-CONNECT-TIMEOUT seconds: cl+ssl waits on the raw descriptor, which the
-socket's own idle windows do not bound."
+  "Keep the deadline stream under TLS so login and queries use its idle
+windows. CONNECT-TIMEOUT also bounds the whole handshake."
   (with-slots (host tls-verify tls-ca-file connect-timeout) connection
-    (let* ((socket (%socket connection))
-           (raw (or (io-socket:deadline-stream-fd socket)
-                    (usocket:socket-stream (io-socket:deadline-stream-socket socket)))))
-      (flet ((handshake ()
-               (cl-stack-ssl:make-tls-client-stream raw :hostname host
-                                                        :verify (%effective-verify tls-verify host)
-                                                        :ca-file tls-ca-file)))
-        (setf (%stream connection)
-              (if connect-timeout
-                  (io-socket:with-io-deadline (connect-timeout) (handshake))
-                  (handshake))
-              (%tls-p connection) t)))))
+    (flet ((handshake ()
+             (io-socket:with-tls-io
+                 (cl-stack-ssl:make-tls-client-stream
+                  (%socket connection) :hostname host
+                  :verify (%effective-verify tls-verify host)
+                  :ca-file tls-ca-file))))
+      (setf (%stream connection)
+            (if connect-timeout
+                (io-socket:with-io-deadline (connect-timeout) (handshake))
+                (handshake))
+            (%tls-p connection) t))))
 
 (defun %client-capabilities (server-caps database tls)
   (logand server-caps

@@ -9,10 +9,6 @@
 (defun %cert (name)
   (namestring (asdf:system-relative-pathname "mysql-protocol" (format nil "tests/certs/~a" name))))
 
-(defun %raw (s)
-  (or (io-socket:deadline-stream-fd s)
-      (usocket:socket-stream (io-socket:deadline-stream-socket s))))
-
 (defun %tls-greeting ()
   (%greeting "mysql_native_password"
              :caps (logior mysql-protocol::+client-long-password+
@@ -22,23 +18,24 @@
                            mysql-protocol::+client-plugin-auth+
                            mysql-protocol::+client-ssl+)))
 
-(defun %tls-server (&key (cert "server") context)
-  "Script: greet with CLIENT_SSL, take the SSLRequest, serve TLS with CERT
-(.crt / .key) on CONTEXT when given, then log in and drain. Every wait is
-bounded (10 s), so a client that stalls fails the test instead of hanging it."
+(defun %tls-server (&key (cert "server") context
+                      (reply (lambda (tls) (%send tls 3 +ok+))))
+  "Upgrade to TLS, read the login packet, run REPLY and drain until disconnect.
+Keep the deadline stream wrapped so the ten-second bound covers TLS too."
   (lambda (s)
     (io-socket:with-io-deadline (10)
       (%send s 0 (%tls-greeting))
       (%recv s)
       (flet ((serve ()
-               (let ((tls (cl+ssl:make-ssl-server-stream
-                           (%raw s) :certificate (%cert (format nil "~a.crt" cert))
-                           :key (%cert (format nil "~a.key" cert)))))
-                 (unwind-protect
-                      (progn (%recv tls)
-                        (%send tls 3 +ok+)
-                        (loop while (%recv tls)))
-                   (ignore-errors (close tls))))))
+               (with-open-stream
+                   (tls (io-socket:with-tls-io
+                            (cl+ssl:make-ssl-server-stream
+                             s :unwrap-stream-p nil
+                             :certificate (%cert (format nil "~a.crt" cert))
+                             :key (%cert (format nil "~a.key" cert)))))
+                 (%recv tls)
+                 (funcall reply tls)
+                 (loop while (%recv tls)))))
         (if context
             (cl+ssl:with-global-context (context) (serve))
             (serve))))))
@@ -103,6 +100,10 @@ TLS, or the MYSQL-CONNECTION-ERROR."
     (ok (typep (and cause (cl-stack-ssl:tls-error-cause cause)) 'cl-stack-ssl:cl+ssl-error)
         "cl+ssl's condition is kept")))
 
+(defun read-timeout-p (condition)
+  (and (typep condition 'mysql-connection-error)
+       (typep (mysql-connection-error-cause condition) 'io-socket:io-read-timeout)))
+
 (deftest tls-silent-peer-is-bounded-by-connect-timeout
   ;; Offer TLS, take the SSLRequest, then never answer the ClientHello: the
   ;; handshake ends after :connect-timeout, not never.
@@ -120,27 +121,18 @@ TLS, or the MYSQL-CONNECTION-ERROR."
                     nil)
                 (mysql-connection-error (e) e))))
          (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
-    (ok (typep e 'mysql-connection-error))
+    (ok (read-timeout-p e) "the transport preserves the read timeout")
     (ok (< seconds 8) (format nil "within the connect timeout (~,1F s)" seconds))))
 
-(defun %tls-silent-server (when)
-  "Script: TLS upgrade, then silence. WHEN :AUTH: take the login packet and
-never answer it. WHEN :RESULT: log in, take a COM_QUERY, send the column
-count and stop there. Bounded (10 s) like %TLS-SERVER."
-  (lambda (s)
-    (io-socket:with-io-deadline (10)
-      (%send s 0 (%tls-greeting))
-      (%recv s)
-      (let ((tls (cl+ssl:make-ssl-server-stream
-                  (%raw s) :certificate (%cert "server.crt") :key (%cert "server.key"))))
-        (unwind-protect
-             (progn (%recv tls)
-               (when (eq when :result)
-                 (%send tls 3 +ok+)
-                 (%recv tls)
-                 (%send tls 1 (octets 1)))
-               (loop while (%recv tls)))
-          (ignore-errors (close tls)))))))
+(defun %tls-silent-server (stage)
+  "Stop replying just after login or after the first result packet."
+  (%tls-server :reply (lambda (tls)
+                        (ecase stage
+                          (:auth nil)
+                          (:result
+                           (%send tls 3 +ok+)
+                           (%recv tls)
+                           (%send tls 1 (octets 1)))))))
 
 (defun %timed (thunk)
   "→ THUNK's value (or the MYSQL-CONNECTION-ERROR it signalled) and the seconds it took."
@@ -157,7 +149,7 @@ count and stop there. Bounded (10 s) like %TLS-SERVER."
                                        :password "S3cr3t-pw!" :time-zone nil :tls :required
                                        :tls-verify nil :connect-timeout 1))
                   nil))
-      (ok (typep e 'mysql-connection-error) "connect fails")
+      (ok (read-timeout-p e) "the transport preserves the read timeout")
       (ok (< seconds 5) (format nil "within the connect timeout (~,1F s)" seconds))
       (ng (search "S3cr3t" (princ-to-string e)) "no password in the error"))))
 
@@ -169,7 +161,7 @@ count and stop there. Bounded (10 s) like %TLS-SERVER."
                       :connect-timeout 5 :read-timeout 1)))
       (ok (connection-tls-p c))
       (multiple-value-bind (e seconds) (%timed (lambda () (query c "SELECT 1") nil))
-        (ok (typep e 'mysql-connection-error) "the query fails")
+        (ok (read-timeout-p e) "the transport preserves the read timeout")
         (ok (< seconds 4) (format nil "within the read timeout (~,1F s)" seconds))
         (ok (not (connection-open-p c)) "and the connection is closed")))))
 
@@ -178,19 +170,10 @@ count and stop there. Bounded (10 s) like %TLS-SERVER."
   (let ((big (make-string 200000 :initial-element #\x))
         (seen nil))
     (with-fake-server (port)
-        (lambda (s)
-          (io-socket:with-io-deadline (10)
-            (%send s 0 (%tls-greeting))
-            (%recv s)
-            (let ((tls (cl+ssl:make-ssl-server-stream
-                        (%raw s) :certificate (%cert "server.crt") :key (%cert "server.key"))))
-              (unwind-protect
-                   (progn (%recv tls)
-                     (%send tls 3 +ok+)
-                     (setf seen (length (%recv tls)))
-                     (%send-all tls (%text-result 253 big))
-                     (loop while (%recv tls)))
-                (ignore-errors (close tls))))))
+        (%tls-server :reply (lambda (tls)
+                              (%send tls 3 +ok+)
+                              (setf seen (length (%recv tls)))
+                              (%send-all tls (%text-result 253 big))))
       (let ((c (connect :host "127.0.0.1" :port port :user "app" :password "pw"
                         :time-zone nil :tls :required :tls-verify nil
                         :connect-timeout 5 :read-timeout 5)))
