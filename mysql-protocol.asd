@@ -22,7 +22,7 @@
   :in-order-to ((test-op (test-op "mysql-protocol/tests"))))
 
 (defsystem "mysql-protocol/tests"
-  :depends-on ("mysql-protocol" "rove")
+  :depends-on ("mysql-protocol" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
